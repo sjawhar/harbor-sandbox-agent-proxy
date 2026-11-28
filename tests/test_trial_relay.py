@@ -8,7 +8,14 @@ import copy
 import datetime
 import json
 import types
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Mapping,
+)
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,7 +32,12 @@ from harbor_sandbox_agent_proxy import model_events, trial_relay
 from harbor_sandbox_agent_proxy.config import RelayConfig
 from harbor_sandbox_agent_proxy.connection import AgentConnection, served_connection_env
 from harbor_sandbox_agent_proxy.outcome import EventSink, RelayOutcome, TrialIdentity
-from harbor_sandbox_agent_proxy.relay import RelayCall, RelayPhase, relay_methods
+from harbor_sandbox_agent_proxy.relay import (
+    PROVIDER_ERROR_KEY,
+    RelayCall,
+    RelayPhase,
+    relay_methods,
+)
 from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
     RequestDialect,
@@ -1022,6 +1034,16 @@ _TOOL_ROW_KEYS = {
     "tool",
     "refused",
 }
+# The keys a model row adds only under ``usage_detail``.
+_DETAIL_ROW_KEYS = {
+    "caller_model",
+    "upstream_model",
+    "response_headers",
+    "stop_reason",
+    "stop_category",
+    "transport_failure",
+    "response_id",
+}
 
 
 def test_usage_refusal_codes_are_the_shared_set() -> None:
@@ -1728,3 +1750,516 @@ async def test_full_mode_is_the_default_and_writes_no_usage_file(
     assert len(relay_instance.calls) == 1
     assert len(relay_instance.events) == 1
     assert not (tmp_path / "sandbox-agent-proxy" / "usage.jsonl").exists()
+
+
+def _message(**fields: object) -> dict[str, object]:
+    """An ordinary Messages answer of the declared model."""
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 3, "output_tokens": 5},
+        **fields,
+    }
+
+
+async def _answer(
+    relay_instance: TrialRelay,
+    upstream: Callable[[httpx.Request], httpx.Response],
+    *bodies: dict[str, pydantic.JsonValue],
+    record: Callable[[RelayCall], Awaitable[None]] | None = None,
+) -> list[dict[str, pydantic.JsonValue]]:
+    """Send each body through the trial's own policy, route and recorder."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record if record is None else record,
+            client=client,
+        )["generate_anthropic"]
+        return [
+            await generate(body, {"x-api-key": relay_instance.agent_key})
+            for body in bodies
+        ]
+
+
+# What the gateway answers beside the body: the deployment and organization that served
+# the call, and a header no setting names.
+_DEPLOYMENT_HEADERS = {
+    "x-litellm-model-id": "deployment-1",
+    "anthropic-organization-id": "organization-1",
+    "x-request-id": "request-1",
+}
+_NAMED_HEADERS = ["X-LiteLLM-Model-Id", "anthropic-organization-id"]
+_RECORDED_HEADERS = {
+    "x-litellm-model-id": "deployment-1",
+    "anthropic-organization-id": "organization-1",
+}
+
+
+def test_the_new_settings_default_to_four_attempts_no_header_and_no_detail() -> None:
+    assert _settings().max_attempts == 4
+    assert _settings().recorded_response_headers == ()
+    assert _settings().usage_detail is False
+    assert _settings(max_attempts=1).max_attempts == 1
+    with pytest.raises(pydantic.ValidationError, match="max_attempts"):
+        _ = _settings(max_attempts=0)
+
+
+async def test_usage_detail_records_exactly_the_named_response_headers(
+    tmp_path: Path,
+) -> None:
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_message(), headers=_DEPLOYMENT_HEADERS)
+
+    named = _usage_relay(
+        tmp_path / "named",
+        recorded_response_headers=_NAMED_HEADERS,
+        usage_detail=True,
+    )
+    unnamed = _usage_relay(tmp_path / "unnamed", usage_detail=True)
+    default = _usage_relay(tmp_path / "default")
+    for relay_instance in (named, unnamed, default):
+        _ = await _answer(relay_instance, upstream, {"model": "claude-test"})
+
+    (named_line,) = _usage_lines(tmp_path / "named")
+    (unnamed_line,) = _usage_lines(tmp_path / "unnamed")
+    (default_line,) = _usage_lines(tmp_path / "default")
+    assert named_line["response_headers"] == _RECORDED_HEADERS
+    assert unnamed_line["response_headers"] == {}
+    assert set(default_line) == _MODEL_ROW_KEYS
+
+
+async def _rewriting_route(call: ModelCall) -> Route:
+    """A host that sends the declared model upstream under another name."""
+    declared = match_declared(call)
+    return Route(
+        "https://upstream.test",
+        auth_headers(call.api, "host-key"),
+        f"{declared}-rewritten",
+        caller_model=declared,
+    )
+
+
+async def test_usage_mode_keeps_both_names_of_a_rewritten_model(tmp_path: Path) -> None:
+    """The line keeps ``model`` as before (null: the rewritten name is not declared), and
+    names the declared model the host matched and the one it sent upstream; a model no
+    declaration admits is refused and named nowhere."""
+    relay_instance = TrialRelay(
+        trial=TrialIdentity(name="usage", directory=tmp_path),
+        config=_settings(record="usage", usage_detail=True),
+        route=_rewriting_route,
+        sink=_Sink(),
+        connection=_CONNECTION,
+    )
+    sent: list[object] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["model"])
+        return httpx.Response(200, json=_message(model="claude-test-rewritten"))
+
+    _ = await _answer(
+        relay_instance,
+        upstream,
+        {"model": "claude-test", "messages": []},
+        {"model": "anthropic/claude-test", "messages": []},
+        {"model": "claude-undeclared", "messages": []},
+    )
+
+    assert sent == ["claude-test-rewritten", "claude-test-rewritten"]
+    bare, prefixed, undeclared = _usage_lines(tmp_path)
+    for line in (bare, prefixed):
+        assert (line["model"], line["caller_model"], line["upstream_model"]) == (
+            None,
+            "claude-test",
+            "claude-test-rewritten",
+        )
+    assert undeclared["refused"] == "model_not_declared"
+    assert (
+        undeclared["model"],
+        undeclared["caller_model"],
+        undeclared["upstream_model"],
+    ) == (None, None, None)
+    text = (tmp_path / "sandbox-agent-proxy" / "usage.jsonl").read_text()
+    assert "claude-undeclared" not in text
+
+
+_REFUSAL_DETAILS = {
+    "type": "refusal",
+    "category": "cyber",
+    "explanation": "free text the line never keeps",
+}
+
+
+def _sse(events: list[dict[str, object]]) -> str:
+    """A server-sent-event body with one ``data:`` line per event."""
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+
+
+def _refusal_stream() -> str:
+    """A streamed refusal, as a worker's streamed call receives it."""
+    return _sse(
+        [
+            {"type": "message_start", "message": _message(stop_reason=None)},
+            {
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": "refusal",
+                    "stop_sequence": None,
+                    "stop_details": _REFUSAL_DETAILS,
+                },
+                "usage": {"output_tokens": 5},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unstreamed", "streamed"])
+async def test_usage_mode_names_the_deployment_and_the_refusal_of_an_answer(
+    tmp_path: Path, stream: bool
+) -> None:
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        if stream:
+            return httpx.Response(
+                200,
+                text=_refusal_stream(),
+                headers={"content-type": "text/event-stream", **_DEPLOYMENT_HEADERS},
+            )
+        return httpx.Response(
+            200,
+            json=_message(stop_reason="refusal", stop_details=_REFUSAL_DETAILS),
+            headers=_DEPLOYMENT_HEADERS,
+        )
+
+    relay_instance = _usage_relay(
+        tmp_path, recorded_response_headers=_NAMED_HEADERS, usage_detail=True
+    )
+    _ = await _answer(
+        relay_instance,
+        upstream,
+        {"model": "claude-test", "messages": [], "stream": stream},
+    )
+
+    (line,) = _usage_lines(tmp_path)
+    assert line["status"] == 200
+    assert line["response_headers"] == _RECORDED_HEADERS
+    assert (line["stop_reason"], line["stop_category"]) == ("refusal", "cyber")
+    text = (tmp_path / "sandbox-agent-proxy" / "usage.jsonl").read_text()
+    assert "free text" not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "failure"),
+    [
+        pytest.param(
+            httpx.ReadTimeout("no answer within the read timeout"),
+            504,
+            "read_timeout",
+            id="read-timeout",
+        ),
+        pytest.param(
+            httpx.ConnectError("connection refused"),
+            502,
+            "connect_failure",
+            id="connection-refused",
+        ),
+    ],
+)
+async def test_usage_mode_names_the_class_of_a_transport_failure(
+    tmp_path: Path, error: httpx.HTTPError, status: int, failure: str
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        raise error
+
+    relay_instance = _usage_relay(tmp_path, max_attempts=1, usage_detail=True)
+    (result,) = await _answer(relay_instance, upstream, {"model": "claude-test"})
+
+    assert len(sent) == 1
+    error_payload = result[PROVIDER_ERROR_KEY]
+    assert isinstance(error_payload, dict)
+    assert error_payload["status"] == status
+    (line,) = _usage_lines(tmp_path)
+    assert (line["status"], line["transport_failure"]) == (status, failure)
+
+
+def _answer_stream(message_id: str, *, cut: bool) -> str:
+    """A Messages stream whose ``message_start`` names ``message_id``: whole, or cut by
+    the gateway's error event at its time bound before the message ends."""
+    start = {
+        "type": "message_start",
+        "message": _message(id=message_id, stop_reason=None),
+    }
+    if cut:
+        error = {"type": "api_error", "message": "stream cut at the 580 s bound"}
+        return _sse([start, {"type": "error", "error": error}])
+    end = {"stop_reason": "end_turn", "stop_sequence": None}
+    return _sse(
+        [
+            start,
+            {"type": "message_delta", "delta": end, "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "response_id"),
+    [
+        pytest.param("cut", 500, "msg_cut", id="stream-cut-by-the-gateway"),
+        pytest.param("whole", 200, "msg_whole", id="whole-stream"),
+        pytest.param("unstreamed", 200, "msg_unstreamed", id="unstreamed"),
+    ],
+)
+async def test_usage_detail_keeps_the_upstream_response_id(
+    tmp_path: Path, kind: str, status: int, response_id: str
+) -> None:
+    """The id the upstream gave its answer is kept: a stream's from its ``message_start``,
+    before the gateway's cut can end the stream in an error event, else the answer's
+    own; without ``usage_detail`` the line names no id, as before."""
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        if kind == "unstreamed":
+            return httpx.Response(200, json=_message(id=response_id))
+        return httpx.Response(
+            200,
+            text=_answer_stream(response_id, cut=kind == "cut"),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    body: dict[str, pydantic.JsonValue] = {
+        "model": "claude-test",
+        "messages": [],
+        "stream": kind != "unstreamed",
+    }
+    detailed = _usage_relay(tmp_path / "detail", max_attempts=1, usage_detail=True)
+    default = _usage_relay(tmp_path / "default", max_attempts=1)
+    (result,) = await _answer(detailed, upstream, copy.deepcopy(body))
+    _ = await _answer(default, upstream, copy.deepcopy(body))
+
+    if kind == "cut":
+        error_payload = result[PROVIDER_ERROR_KEY]
+        assert isinstance(error_payload, dict)
+        assert "580 s bound" in str(error_payload["message"])
+    (line,) = _usage_lines(tmp_path / "detail")
+    assert (line["status"], line["response_id"], line["transport_failure"]) == (
+        status,
+        response_id,
+        None,
+    )
+    (default_line,) = _usage_lines(tmp_path / "default")
+    assert default_line["status"] == status
+    assert set(default_line) == _MODEL_ROW_KEYS
+
+
+async def test_named_headers_without_usage_detail_add_no_key_to_the_line(
+    tmp_path: Path,
+) -> None:
+    """Naming response headers without ``usage_detail`` is a setting of its own, so the
+    config takes it: the call's record keeps the headers (outcome.json in full mode) and a
+    named retry-after reaches the caller's message, while the usage line keeps the
+    record-usage branch's keys."""
+    relay_instance = _usage_relay(
+        tmp_path,
+        max_attempts=1,
+        recorded_response_headers=[*_NAMED_HEADERS, "retry-after"],
+    )
+    recorded: list[RelayCall] = []
+
+    async def record(call: RelayCall) -> None:
+        recorded.append(call)
+        await relay_instance.record(call)
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"message": "shed"}},
+            headers={"retry-after": "600", **_DEPLOYMENT_HEADERS},
+        )
+
+    (result,) = await _answer(
+        relay_instance, upstream, {"model": "claude-test"}, record=record
+    )
+
+    error_payload = result[PROVIDER_ERROR_KEY]
+    assert isinstance(error_payload, dict)
+    assert error_payload["message"] == (
+        'generate_anthropic: gateway error (HTTP 429): shed (retry-after: "600")'
+    )
+    [call] = recorded
+    assert call.response_headers == {**_RECORDED_HEADERS, "retry-after": "600"}
+    (line,) = _usage_lines(tmp_path)
+    assert set(line) == _MODEL_ROW_KEYS
+
+
+_FROZEN_AT = datetime.datetime(2026, 11, 28, 9, 0, tzinfo=datetime.UTC)
+
+
+@pytest.fixture
+def frozen_relay_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the relay's clock and its backoff, so each line it writes is the same bytes
+    on every run."""
+    monkeypatch.setattr(
+        "harbor_sandbox_agent_proxy.relay.datetime",
+        types.SimpleNamespace(
+            datetime=types.SimpleNamespace(now=lambda tz=None: _FROZEN_AT),
+            UTC=datetime.UTC,
+        ),
+    )
+    monkeypatch.setattr(
+        "harbor_sandbox_agent_proxy.relay.time",
+        types.SimpleNamespace(monotonic=lambda: 0.0),
+    )
+    monkeypatch.setattr("harbor_sandbox_agent_proxy.relay._BASE_BACKOFF_SEC", 0.0)
+
+
+def _call_id_route() -> Callable[[ModelCall], Awaitable[Route]]:
+    """A host that names each call's id, as a relay host that keeps a route journal does."""
+    ids = iter(range(1, 1_000))
+
+    async def route(call: ModelCall) -> Route:
+        return Route(
+            "https://upstream.test",
+            {
+                **auth_headers(call.api, "host-key"),
+                "x-bet-eval-call-id": f"call-{next(ids)}",
+            },
+            match_declared(call),
+        )
+
+    return route
+
+
+async def _ordinary_calls(
+    directory: Path, **settings: object
+) -> list[dict[str, pydantic.JsonValue]]:
+    """Three calls in usage mode: one answered on its third attempt, one the upstream
+    refuses on all four, one that never connects on any of its four."""
+    relay_instance = TrialRelay(
+        trial=TrialIdentity(name="usage", directory=directory),
+        config=_settings(record="usage", **settings),
+        route=_call_id_route(),
+        sink=_Sink(),
+        connection=_CONNECTION,
+    )
+    statuses = [429, 429, 200, 503, 503, 503, 503, None, None, None, None]
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        status = statuses.pop(0)
+        if status is None:
+            raise httpx.ConnectError("connection refused")
+        if status == 200:
+            return httpx.Response(200, json=_message(), headers=_DEPLOYMENT_HEADERS)
+        return httpx.Response(
+            status,
+            json={"error": {"message": "slow down"}},
+            headers={"retry-after": "0", **_DEPLOYMENT_HEADERS},
+        )
+
+    results = await _answer(
+        relay_instance,
+        upstream,
+        {"model": "claude-test", "messages": []},
+        {"model": "claude-test", "messages": []},
+        {"model": "claude-test", "messages": []},
+    )
+    assert statuses == []
+    return results
+
+
+# The usage.jsonl the record-usage branch (28c74cff) writes for ``_ordinary_calls`` under
+# a frozen clock, byte for byte.
+_RECORD_USAGE_LINES = (
+    '{"cache_read_tokens": null, "cache_write_tokens": null, "call_id": "call-1", '
+    '"call_id_source": "header", "dialect": "messages", "input_tokens": 3, '
+    '"model": "claude-test", "output_tokens": 5, "phase": "agent", '
+    '"recorded_bytes": 577, "refused": null, "request_bytes": 40, '
+    '"response_bytes": 194, "status": 200, "trial": "usage", '
+    '"ts_request": "2026-11-28T09:00:00+00:00", '
+    '"ts_response": "2026-11-28T09:00:00+00:00"}\n'
+    '{"cache_read_tokens": null, "cache_write_tokens": null, "call_id": "call-2", '
+    '"call_id_source": "header", "dialect": "messages", "input_tokens": null, '
+    '"model": "claude-test", "output_tokens": null, "phase": "agent", '
+    '"recorded_bytes": 434, "refused": null, "request_bytes": 40, '
+    '"response_bytes": 35, "status": 503, "trial": "usage", '
+    '"ts_request": "2026-11-28T09:00:00+00:00", '
+    '"ts_response": "2026-11-28T09:00:00+00:00"}\n'
+    '{"cache_read_tokens": null, "cache_write_tokens": null, "call_id": "call-3", '
+    '"call_id_source": "header", "dialect": "messages", "input_tokens": null, '
+    '"model": "claude-test", "output_tokens": null, "phase": "agent", '
+    '"recorded_bytes": 488, "refused": null, "request_bytes": 40, '
+    '"response_bytes": 89, "status": 502, "trial": "usage", '
+    '"ts_request": "2026-11-28T09:00:00+00:00", '
+    '"ts_response": "2026-11-28T09:00:00+00:00"}\n'
+)
+
+
+@pytest.mark.usefixtures("frozen_relay_clock")
+async def test_the_new_fields_at_their_defaults_keep_record_usages_line_and_retries(
+    tmp_path: Path,
+) -> None:
+    """A config that sets none of the new fields retries and records each call as the
+    record-usage branch (28c74cff) did: the same attempts, the same messages and the same
+    usage.jsonl, byte for byte. ``usage_detail`` adds exactly its seven keys, and grows
+    only the records of the calls that name a response id or a transport failure's
+    class."""
+    answered, refused, unreached = await _ordinary_calls(tmp_path / "default")
+
+    assert answered == _message()
+    assert refused == {
+        PROVIDER_ERROR_KEY: {
+            "status": 503,
+            "message": "generate_anthropic: gateway error (HTTP 503): slow down",
+            "body": {"error": {"message": "slow down"}},
+        }
+    }
+    transport_error = "generate_anthropic: gateway transport error: connection refused"
+    assert unreached == {
+        PROVIDER_ERROR_KEY: {
+            "status": 502,
+            "message": f"generate_anthropic: gateway error (HTTP 502): {transport_error}",
+            "body": {"error": {"message": transport_error}},
+        }
+    }
+    usage = tmp_path / "default" / "sandbox-agent-proxy" / "usage.jsonl"
+    assert usage.read_text() == _RECORD_USAGE_LINES
+
+    _ = await _ordinary_calls(tmp_path / "detail", usage_detail=True)
+
+    default_lines = _usage_lines(tmp_path / "default")
+    detail_lines = _usage_lines(tmp_path / "detail")
+    assert [
+        {key: value for key, value in line.items() if key not in _DETAIL_ROW_KEYS}
+        for line in detail_lines
+    ] == [
+        {
+            **default_lines[0],
+            "recorded_bytes": 577 + len(',"response_id":"msg_1"'),
+        },
+        default_lines[1],
+        {
+            **default_lines[2],
+            "recorded_bytes": 488 + len(',"transport_failure":"connect_failure"'),
+        },
+    ]
+    detail = {
+        "caller_model": None,
+        "upstream_model": "claude-test",
+        "response_headers": {},
+        "stop_reason": None,
+        "stop_category": None,
+        "transport_failure": None,
+        "response_id": None,
+    }
+    assert [{key: line[key] for key in _DETAIL_ROW_KEYS} for line in detail_lines] == [
+        {**detail, "stop_reason": "end_turn", "response_id": "msg_1"},
+        detail,
+        {**detail, "transport_failure": "connect_failure"},
+    ]

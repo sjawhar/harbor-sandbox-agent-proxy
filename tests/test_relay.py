@@ -58,6 +58,7 @@ import copy
 import dataclasses
 import json
 import pathlib
+import re
 from typing import TYPE_CHECKING, Literal, override
 
 import httpx
@@ -1328,6 +1329,279 @@ async def test_an_upstream_error_message_is_surfaced() -> None:
     )
 
     assert "bad request field" in str(outcome.error["message"])
+
+
+# --- attempts, transport failures and response headers ----------------------------------
+
+# How a client reads the upstream retry-after back from the end of an error message.
+_RETRY_AFTER_MARK = re.compile(r' \(retry-after: ("(?:[^"\\]|\\.)*")\)\Z')
+
+
+def _retry_after_in(message: pydantic.JsonValue) -> str | None:
+    match = _RETRY_AFTER_MARK.search(str(message))
+    return None if match is None else json.loads(match.group(1))
+
+
+def _shed(_request: httpx.Request) -> httpx.Response:
+    """The gateway's shed: a 429 that asks the caller to wait 600 s."""
+    return httpx.Response(
+        429,
+        json={"error": {"type": "rate_limit_error", "message": "shed"}},
+        headers={"retry-after": "600"},
+    )
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Every wait the relay makes between attempts, made at once."""
+    waited: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(relay.anyio, "sleep", sleep)
+    return waited
+
+
+_RECORDS_RETRY_AFTER = frozenset({"retry-after"})
+
+
+async def test_one_attempt_returns_a_429_at_once_with_its_retry_after_in_the_message(
+    sleeps: list[float],
+) -> None:
+    """With ``max_attempts`` 1 the relay sends the call once and gives the caller the 429
+    itself, at once, with the upstream's retry-after in a form the caller reads back."""
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "m"},
+        _shed,
+        policy=_policy(max_attempts=1, recorded_response_headers=_RECORDS_RETRY_AFTER),
+    )
+
+    assert len(outcome.recorder.requests) == 1
+    assert sleeps == []
+    assert outcome.error["status"] == 429
+    assert outcome.error["message"] == (
+        'generate_anthropic: gateway error (HTTP 429): shed (retry-after: "600")'
+    )
+    assert _retry_after_in(outcome.error["message"]) == "600"
+    [call] = outcome.calls
+    assert (call.status, call.response_headers) == (429, {"retry-after": "600"})
+
+
+async def test_the_default_policy_still_makes_four_attempts_and_adds_no_retry_after() -> (
+    None
+):
+    default = relay.RelayPolicy(caller_key=_CALLER_KEY, allowed_models=_DECLARED)
+
+    def slow_down(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"message": "slow down"}},
+            headers={"retry-after": "0"},
+        )
+
+    outcome = await _call(
+        "generate_anthropic", {"model": "m"}, slow_down, policy=default
+    )
+
+    assert len(outcome.recorder.requests) == 4
+    assert outcome.error["status"] == 429
+    assert outcome.error["message"] == (
+        "generate_anthropic: gateway error (HTTP 429): slow down"
+    )
+    assert (
+        default.max_attempts,
+        default.recorded_response_headers,
+        default.usage_detail,
+    ) == (4, frozenset(), False)
+    [call] = outcome.calls
+    assert call.response_headers == {}
+    assert "response_headers" not in call.model_dump()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unstreamed", "streamed"])
+@pytest.mark.parametrize(
+    ("error", "status", "failure"),
+    [
+        pytest.param(
+            httpx.ReadTimeout("no answer within the read timeout"),
+            504,
+            "read_timeout",
+            id="read-timeout",
+        ),
+        pytest.param(
+            httpx.ConnectError("connection refused"),
+            502,
+            "connect_failure",
+            id="connection-refused",
+        ),
+        pytest.param(
+            httpx.ConnectTimeout("no connection"),
+            504,
+            "connect_failure",
+            id="connect-timeout",
+        ),
+        pytest.param(
+            httpx.RemoteProtocolError("peer closed the connection"),
+            502,
+            "other",
+            id="other-transport-error",
+        ),
+    ],
+)
+async def test_a_read_timeout_and_a_connect_failure_are_two_named_classes(
+    error: httpx.HTTPError, status: int, failure: str, stream: bool
+) -> None:
+    """Under ``usage_detail``, a 502 or 504 the relay makes of a transport failure names the
+    failure's class, so a reader tells a request never sent from one the upstream did not
+    answer in time; without it the call records no class, as before."""
+
+    def fail(_request: httpx.Request) -> httpx.Response:
+        raise error
+
+    detailed = await _call(
+        "generate_anthropic",
+        {"model": "m", "stream": stream},
+        fail,
+        policy=_policy(usage_detail=True),
+    )
+    default = await _call("generate_anthropic", {"model": "m", "stream": stream}, fail)
+
+    assert detailed.error["status"] == default.error["status"] == status
+    assert len(detailed.recorder.requests) == len(default.recorder.requests) == 4
+    [call] = detailed.calls
+    assert (call.status, call.transport_failure) == (status, failure)
+    [plain] = default.calls
+    assert plain.transport_failure is None
+    assert "transport_failure" not in plain.model_dump()
+
+
+async def test_one_attempt_gives_a_streamed_429_at_once_with_its_retry_after(
+    sleeps: list[float],
+) -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "m", "stream": True, "messages": []},
+        _shed,
+        policy=_policy(max_attempts=1, recorded_response_headers=_RECORDS_RETRY_AFTER),
+    )
+
+    assert outcome.forwarded["stream"] is True
+    assert len(outcome.recorder.requests) == 1
+    assert sleeps == []
+    assert outcome.error["status"] == 429
+    assert _retry_after_in(outcome.error["message"]) == "600"
+    assert outcome.calls[0].response_headers == {"retry-after": "600"}
+
+
+# A stream the gateway cuts at its time bound: the reply starts, then an error event.
+_CUT_STREAM_EVENTS: list[_Json] = [
+    *_ANTHROPIC_STREAM_EVENTS[:3],
+    {
+        "type": "error",
+        "error": {"type": "api_error", "message": "stream cut at the 580 s bound"},
+    },
+]
+
+
+@pytest.mark.parametrize(("max_attempts", "sent"), [(1, 1), (4, 4)])
+async def test_a_stream_cut_is_retried_only_within_max_attempts(
+    max_attempts: int, sent: int
+) -> None:
+    """A stream that ends in the gateway's error event is the 500 that names its bound;
+    with ``max_attempts`` 1 the caller gets it after the one attempt."""
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "m", "stream": True, "messages": []},
+        _sse_events_responds(_CUT_STREAM_EVENTS),
+        policy=_policy(
+            max_attempts=max_attempts, recorded_response_headers=_RECORDS_RETRY_AFTER
+        ),
+    )
+
+    assert len(outcome.recorder.requests) == sent
+    assert outcome.error["status"] == 500
+    assert outcome.error["message"] == (
+        "generate_anthropic: gateway error (HTTP 500): stream cut at the 580 s bound"
+    )
+    [call] = outcome.calls
+    assert (call.status, call.transport_failure) == (500, None)
+
+
+# A stream whose message_start names msg_1, then a data line that is no JSON.
+_MALFORMED_AFTER_START = (
+    f"data: {json.dumps(_ANTHROPIC_STREAM_EVENTS[0])}\n\ndata: {{not json\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("responder", "status"),
+    [
+        pytest.param(_sse_events_responds(_CUT_STREAM_EVENTS), 500, id="gateway-cut"),
+        pytest.param(_sse_text_responds(_MALFORMED_AFTER_START), 502, id="malformed"),
+    ],
+)
+async def test_a_stream_that_fails_keeps_the_id_its_message_start_named(
+    responder: Callable[[httpx.Request], httpx.Response], status: int
+) -> None:
+    """Under ``usage_detail`` the call keeps the upstream's response id even when its
+    stream fails after ``message_start``; without it the record names no id, as before."""
+    detailed = await _call(
+        "generate_anthropic",
+        {"model": "m", "stream": True, "messages": []},
+        responder,
+        policy=_policy(max_attempts=1, usage_detail=True),
+    )
+    default = await _call(
+        "generate_anthropic",
+        {"model": "m", "stream": True, "messages": []},
+        responder,
+        policy=_policy(max_attempts=1),
+    )
+
+    [call] = detailed.calls
+    assert (call.status, call.response_id, call.transport_failure) == (
+        status,
+        "msg_1",
+        None,
+    )
+    [plain] = default.calls
+    assert (plain.status, plain.response_id) == (status, None)
+    assert "response_id" not in plain.model_dump()
+
+
+async def test_a_host_that_rewrites_the_model_sends_its_name_and_records_both() -> None:
+    async def rewrite(call: ModelCall) -> Route:
+        declared = match_declared(call)
+        return Route(
+            "https://gw.test/anthropic",
+            auth_headers(call.api, "launch-token"),
+            f"{declared}-rewritten",
+            caller_model=declared,
+        )
+
+    detailed = await _call(
+        "generate_anthropic",
+        {"model": "m", "messages": []},
+        _responds(200, {"content": []}),
+        route=rewrite,
+        policy=_policy(usage_detail=True),
+    )
+    default = await _call(
+        "generate_anthropic",
+        {"model": "m", "messages": []},
+        _responds(200, {"content": []}),
+        route=rewrite,
+    )
+
+    assert detailed.forwarded["model"] == default.forwarded["model"] == "m-rewritten"
+    [call] = detailed.calls
+    assert (call.model, call.caller_model) == ("m-rewritten", "m")
+    assert call.model_dump(mode="json")["caller_model"] == "m"
+    [plain] = default.calls
+    assert (plain.model, plain.caller_model) == ("m-rewritten", None)
+    assert "caller_model" not in plain.model_dump()
 
 
 # --- the caller ---------------------------------------------------------------------------

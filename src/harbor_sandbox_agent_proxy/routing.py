@@ -41,11 +41,18 @@ class ModelCall:
 
 @dataclasses.dataclass(frozen=True)
 class Route:
-    """A host-selected destination for one permitted model call."""
+    """A host-selected destination for one permitted model call.
+
+    ``model`` is the name the relay sends upstream. ``caller_model`` is the declared model
+    the host matched for the call (``match_declared``), never a name the client sent that
+    no declaration admits. A host that sends another name upstream than the declared one
+    sets it, so the call's record keeps both names; ``None`` when the host names none.
+    """
 
     base_url: str
     headers: Mapping[str, str]
     model: str
+    caller_model: str | None = None
 
 
 class RouteRefused(Exception):

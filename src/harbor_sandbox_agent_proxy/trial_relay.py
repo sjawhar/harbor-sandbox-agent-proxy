@@ -282,6 +282,9 @@ class TrialRelay:
             max_request_bytes=self.config.max_request_bytes,
             max_calls=self.config.max_calls,
             max_recorded_bytes=self.config.max_recorded_bytes,
+            max_attempts=self.config.max_attempts,
+            recorded_response_headers=frozenset(self.config.recorded_response_headers),
+            usage_detail=self.config.usage_detail,
         )
 
     async def _hold_proxy(
@@ -393,9 +396,41 @@ class TrialRelay:
         with destination.open("a", encoding="utf-8") as handle:
             handle.write(redacted + "\n")
 
+    def _declared_or_none(self, model: str | None, provider: str) -> str | None:
+        """``model`` when a declaration names it, bare or under ``provider``; else None."""
+        if model is not None and any(
+            declared in (model, f"{provider}/{model}")
+            for declared in self.config.declared_models
+        ):
+            return model
+        return None
+
+    def _usage_detail(self, call: RelayCall) -> dict[str, object]:
+        """The seven keys a usage line carries under ``usage_detail``."""
+        return {
+            "caller_model": self._declared_or_none(call.caller_model, call.provider),
+            "upstream_model": call.model,
+            "response_headers": call.response_headers,
+            **_stop(call),
+            "transport_failure": call.transport_failure,
+            "response_id": _token(call.response_id, limit=128),
+        }
+
     async def _record_usage(self, call: RelayCall) -> None:
         """Count one call, pass its model event to the sink live, and append its token
-        usage to usage.jsonl; keep no call or event in memory."""
+        usage to usage.jsonl; keep no call or event in memory.
+
+        Under ``usage_detail`` the line also carries seven keys: ``caller_model``,
+        written only when a declaration names it, as ``model`` is; ``upstream_model``,
+        the name the host's route selected to send upstream, whatever it is, so a host
+        that rewrites the model keeps both names; ``response_headers``, only the headers
+        the config names; ``stop_reason`` and ``stop_category``, a Messages answer's
+        ``stop_reason`` and ``stop_details.category``; ``transport_failure``; and
+        ``response_id``, the upstream's id for its answer, kept when a stream it started
+        then failed.
+        Without it the line has the record-usage branch's keys and values; with no
+        response header named either, it is that branch's line byte for byte.
+        """
         self._counts[f"{call.phase}_calls"] += 1
         self._dropped_betas.update(
             stripped.removeprefix("anthropic-beta:")
@@ -420,20 +455,14 @@ class TrialRelay:
                 if usage is None and event.error is not None:
                     usage = await _error_usage(call)
                 await self.sink.record(event)
-            line = {
+            line: dict[str, object] = {
                 **_call_id(call),
                 "dialect": _dialect(call),
                 "trial": self.trial.name,
                 "phase": call.phase,
                 "ts_request": call.ts_request.isoformat(),
                 "ts_response": call.ts_response.isoformat(),
-                "model": call.model
-                if call.model is not None
-                and any(
-                    declared in (call.model, f"{call.provider}/{call.model}")
-                    for declared in self.config.declared_models
-                )
-                else None,
+                "model": self._declared_or_none(call.model, call.provider),
                 "status": call.status,
                 "refused": _refusal_code(call.refused),
                 **_reported_counts(call, usage),
@@ -441,6 +470,8 @@ class TrialRelay:
                 "response_bytes": len(json.dumps(call.response).encode("utf-8")),
                 "recorded_bytes": len(call.model_dump_json().encode("utf-8")),
             }
+            if self.config.usage_detail:
+                line.update(self._usage_detail(call))
             self._append_usage_line(line)
         except Exception as error:
             if self.record_error is None:
@@ -579,6 +610,31 @@ def _call_id(call: RelayCall) -> dict[str, str]:
 def _dialect(call: RelayCall) -> str | None:
     value = str(getattr(call.dialect, "value", call.dialect))
     return value if value in USAGE_DIALECTS else None
+
+
+def _stop(call: RelayCall) -> dict[str, str | None]:
+    """A Messages answer's ``stop_reason`` and ``stop_details.category`` (a stream's from
+    its assembled message), each only as a short token; null where the answer names none
+    and for every other dialect."""
+    reason: object = None
+    category: object = None
+    if call.dialect == RequestDialect.MESSAGES and isinstance(call.response, dict):
+        reason = call.response.get("stop_reason")
+        details = call.response.get("stop_details")
+        if isinstance(details, dict):
+            category = details.get("category")
+    return {"stop_reason": _token(reason), "stop_category": _token(category)}
+
+
+def _token(value: object, *, limit: int = 64) -> str | None:
+    """``value`` when it is a provider's short code or id, never free text; else None."""
+    if (
+        isinstance(value, str)
+        and 0 < len(value) <= limit
+        and all(c.isalnum() or c in "-_.:" for c in value)
+    ):
+        return value
+    return None
 
 
 _Path = tuple[str, ...]

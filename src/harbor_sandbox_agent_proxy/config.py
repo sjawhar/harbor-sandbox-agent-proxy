@@ -25,6 +25,22 @@ class RelayConfig(BaseModel):
     max_request_bytes: int = Field(default=32 * 1024 * 1024, gt=0)
     max_calls: int = Field(default=10_000, gt=0)
     max_recorded_bytes: int = Field(default=2 * 1024 * 1024 * 1024, gt=0)
+    # The upstream attempts one forwarded call may make. 1 sends each call once and gives
+    # the caller every answer, a retryable one too, so the caller's own client retries.
+    max_attempts: int = Field(default=4, gt=0)
+    # Response headers (names compared case-insensitively) each forwarded call records
+    # from the answer it returns. Naming "retry-after" also puts an upstream retry-after
+    # into the error message the caller receives: `(retry-after: "<value>")`, the
+    # header's value as a JSON string, at the end of the message. A usage line writes
+    # them only under `usage_detail`.
+    recorded_response_headers: tuple[str, ...] = ()
+    # Whether each call's record keeps its detail: the declared model the host matched,
+    # a transport failure's class and the upstream's id for its answer, and, in usage
+    # mode, seven more keys in its line (caller_model, upstream_model, response_headers,
+    # stop_reason, stop_category, transport_failure, response_id). False, with no header
+    # named above, keeps every record and usage line as the record-usage branch wrote
+    # them.
+    usage_detail: bool = False
     # "full" keeps every call and Inspect event for outcome.json and the verifier's
     # conversation. "usage" keeps neither: each call appends one line of token usage to
     # sandbox-agent-proxy/usage.jsonl, and the verifier's conversation is refused.

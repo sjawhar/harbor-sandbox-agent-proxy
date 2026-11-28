@@ -59,6 +59,18 @@ default host, or name a subclass that overrides the host seam:
 }
 ```
 
+The relay retries a transient upstream failure until a call has made `max_attempts`
+attempts (4 by default; 1 gives the agent every answer, a retryable one too). Each
+forwarded call records the response headers that `recorded_response_headers` names
+(none by default). Naming `retry-after` also ends the message of an error answer that
+carried one with `(retry-after: "<value>")`, the header's value as a JSON string, so
+the agent's own client can wait as the upstream asked. `usage_detail` (false by
+default) makes each call record the declared model its route matched, a transport
+failure's class and the upstream's id for its answer, and makes each usage line carry
+seven more keys: `caller_model`, `upstream_model`, `response_headers`, `stop_reason`,
+`stop_category`, `transport_failure` and `response_id`. With none of these set, every
+record and usage line is as before.
+
 `RelayEnvironment` defines four methods a host can override:
 
 * `route(call)` selects the permitted call's `Route`. The default matches a declared
@@ -68,7 +80,10 @@ default host, or name a subclass that overrides the host seam:
   (`ANTHROPIC_BASE_URL`; `OPENAI_BASE_URL` or `OPENAI_API_BASE`; or
   `GOOGLE_BASE_URL`) or its public endpoint. It raises `RouteRefused` for a model that
   is not declared and `RuntimeError` when its provider has no host key. A host may
-  raise `RouteRefused` to deny a call; other route errors propagate.
+  raise `RouteRefused` to deny a call; other route errors propagate. A host that sends
+  another model name upstream than the declared one sets `Route.caller_model` to the
+  declared model it matched, so, under `usage_detail`, the call's record keeps both
+  names.
 * `protected_values()` returns values that must neither enter the sandbox nor appear
   in records. The default returns the configured default-route keys.
 * `open_event_sink(trial)` opens the destination for the trial's Inspect events. The
