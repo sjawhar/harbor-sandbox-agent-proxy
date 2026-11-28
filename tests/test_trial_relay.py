@@ -31,7 +31,12 @@ from harbor.environments.base import BaseEnvironment
 from harbor_sandbox_agent_proxy import model_events, trial_relay
 from harbor_sandbox_agent_proxy.config import RelayConfig
 from harbor_sandbox_agent_proxy.connection import AgentConnection, served_connection_env
-from harbor_sandbox_agent_proxy.outcome import EventSink, RelayOutcome, TrialIdentity
+from harbor_sandbox_agent_proxy.outcome import (
+    EventSink,
+    JsonOutcomeSink,
+    RelayOutcome,
+    TrialIdentity,
+)
 from harbor_sandbox_agent_proxy.relay import (
     PROVIDER_ERROR_KEY,
     RelayCall,
@@ -1810,6 +1815,14 @@ def test_the_new_settings_default_to_four_attempts_no_header_and_no_detail() -> 
         _ = _settings(max_attempts=0)
 
 
+def test_max_attempts_is_refused_above_one_hundred() -> None:
+    assert _settings(max_attempts=100).max_attempts == 100
+    with pytest.raises(
+        pydantic.ValidationError, match="max_attempts\n  Input should be less than or"
+    ):
+        _ = _settings(max_attempts=101)
+
+
 async def test_usage_detail_records_exactly_the_named_response_headers(
     tmp_path: Path,
 ) -> None:
@@ -2102,22 +2115,26 @@ async def test_named_headers_without_usage_detail_add_no_key_to_the_line(
 _FROZEN_AT = datetime.datetime(2026, 11, 28, 9, 0, tzinfo=datetime.UTC)
 
 
-@pytest.fixture
-def frozen_relay_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stop the relay's clock and its backoff, so each line it writes is the same bytes
-    on every run."""
-    monkeypatch.setattr(
+def _freeze_relay_clock(patch: pytest.MonkeyPatch) -> None:
+    """Stop the relay's clock and its backoff, so each record and line it writes is the
+    same bytes on every run. ``fixtures/record_usage/generate.py`` runs it too."""
+    patch.setattr(
         "harbor_sandbox_agent_proxy.relay.datetime",
         types.SimpleNamespace(
             datetime=types.SimpleNamespace(now=lambda tz=None: _FROZEN_AT),
             UTC=datetime.UTC,
         ),
     )
-    monkeypatch.setattr(
+    patch.setattr(
         "harbor_sandbox_agent_proxy.relay.time",
         types.SimpleNamespace(monotonic=lambda: 0.0),
     )
-    monkeypatch.setattr("harbor_sandbox_agent_proxy.relay._BASE_BACKOFF_SEC", 0.0)
+    patch.setattr("harbor_sandbox_agent_proxy.relay._BASE_BACKOFF_SEC", 0.0)
+
+
+@pytest.fixture
+def frozen_relay_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    _freeze_relay_clock(monkeypatch)
 
 
 def _call_id_route() -> Callable[[ModelCall], Awaitable[Route]]:
@@ -2205,12 +2222,9 @@ _RECORD_USAGE_LINES = (
 async def test_the_new_fields_at_their_defaults_keep_record_usages_line_and_retries(
     tmp_path: Path,
 ) -> None:
-    """A config that sets none of the new fields retries and records each call as the
-    record-usage branch (28c74cff) did: the same attempts, the same messages and the same
-    usage.jsonl, byte for byte. ``usage_detail`` adds exactly its seven keys, and grows
-    only the records of the calls that name a response id or a transport failure's
-    class."""
-    answered, refused, unreached = await _ordinary_calls(tmp_path / "default")
+    """A config that sets none of the new fields retries and answers each call as the
+    record-usage branch (28c74cff) did, and writes the same usage.jsonl, byte for byte."""
+    answered, refused, unreached = await _ordinary_calls(tmp_path)
 
     assert answered == _message()
     assert refused == {
@@ -2228,9 +2242,137 @@ async def test_the_new_fields_at_their_defaults_keep_record_usages_line_and_retr
             "body": {"error": {"message": transport_error}},
         }
     }
-    usage = tmp_path / "default" / "sandbox-agent-proxy" / "usage.jsonl"
+    usage = tmp_path / "sandbox-agent-proxy" / "usage.jsonl"
     assert usage.read_text() == _RECORD_USAGE_LINES
 
+
+_RECORD_USAGE_RECORDS = Path(__file__).parent / "fixtures" / "record_usage"
+
+
+def _upstream_script(
+    *answers: httpx.Response | httpx.HTTPError,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A stand-in upstream that gives ``answers`` in order, one per attempt."""
+    left = list(answers)
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        answer = left.pop(0)
+        if isinstance(answer, httpx.HTTPError):
+            raise answer
+        return answer
+
+    return upstream
+
+
+def _sse_answer(text: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        text=text,
+        headers={"content-type": "text/event-stream", **_DEPLOYMENT_HEADERS},
+    )
+
+
+_CHAT_ANSWER = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-test",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "Done."},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+}
+
+
+async def _recorded_calls(directory: Path) -> tuple[str, str]:
+    """Five calls in full mode, one per way the relay forwards and records a call: an
+    unstreamed Messages call answered on its third attempt; a whole Messages stream; a
+    Messages stream the gateway cuts after ``message_start``, on all four attempts; an
+    unstreamed Chat Completions call; and a Messages call that never connects, on all
+    four attempts.
+
+    Returns each call's record as the relay serializes it (the bytes full mode keeps and
+    the recorded-byte cap and a usage line's ``recorded_bytes`` count), one per line, and
+    the outcome.json the default sink writes, every key but Inspect's own ``events``, as
+    sorted JSON. The events are left out: their serialization changes with the Inspect
+    version (CI runs 0.3.278 and the latest) and holds Inspect's random ids.
+    """
+    trial = TrialIdentity(name="full", directory=directory)
+    relay_instance = TrialRelay(
+        trial=trial,
+        config=_settings(declared_models=["anthropic/claude-test", "openai/gpt-test"]),
+        route=_call_id_route(),
+        sink=JsonOutcomeSink(trial, _protected),
+        connection=_CONNECTION,
+    )
+    slow_down = {"error": {"message": "slow down"}}
+    upstream = _upstream_script(
+        httpx.Response(429, json=slow_down, headers={"retry-after": "0"}),
+        httpx.Response(429, json=slow_down, headers={"retry-after": "0"}),
+        httpx.Response(200, json=_message(), headers=_DEPLOYMENT_HEADERS),
+        _sse_answer(_answer_stream("msg_whole", cut=False)),
+        *(_sse_answer(_answer_stream("msg_cut", cut=True)) for _ in range(4)),
+        httpx.Response(200, json=_CHAT_ANSWER, headers=_DEPLOYMENT_HEADERS),
+        *(httpx.ConnectError("connection refused") for _ in range(4)),
+    )
+    asked = [{"role": "user", "content": "Solve the task."}]
+    messages = {"model": "claude-test", "max_tokens": 16, "messages": asked}
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("generate_anthropic", messages),
+        ("generate_anthropic", {**messages, "stream": True}),
+        ("generate_anthropic", {**messages, "stream": True}),
+        ("generate_completions", {"model": "gpt-test", "messages": asked}),
+        ("generate_anthropic", messages),
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        methods = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )
+        for method, body in calls:
+            _ = await methods[method](
+                copy.deepcopy(body),  # pyright: ignore[reportArgumentType]
+                {"x-api-key": relay_instance.agent_key},
+            )
+    outcome = await relay_instance.close()
+    await relay_instance.sink.close(outcome)
+    records = "".join(call.model_dump_json() + "\n" for call in outcome.calls)
+    path = directory / "sandbox-agent-proxy" / "outcome.json"
+    written = json.loads(path.read_text(encoding="utf-8"))
+    events = written.pop("events")
+    assert len(events) == len(outcome.calls) == len(calls)
+    return records, json.dumps(written, sort_keys=True) + "\n"
+
+
+@pytest.mark.usefixtures("frozen_relay_clock")
+async def test_the_new_fields_at_their_defaults_keep_record_usages_records(
+    tmp_path: Path,
+) -> None:
+    """A config that sets none of the new fields records each call, and writes full
+    mode's outcome.json, as the record-usage branch (28c74cff) did: every byte of every
+    record, for unstreamed and streamed Messages calls, a stream the gateway cut, a call
+    that never connected and a Chat Completions call. ``fixtures/record_usage/generate.py``
+    made the fixtures once on 28c74cff's code; its docstring says how."""
+    records, written = await _recorded_calls(tmp_path)
+
+    assert records == (_RECORD_USAGE_RECORDS / "records.jsonl").read_text()
+    assert written == (_RECORD_USAGE_RECORDS / "outcome.json").read_text()
+
+
+@pytest.mark.usefixtures("frozen_relay_clock")
+async def test_usage_detail_adds_its_keys_to_record_usages_lines(
+    tmp_path: Path,
+) -> None:
+    """``usage_detail`` adds exactly its seven keys to the record-usage branch's lines, and
+    grows only the records of the calls that name a response id or a transport failure's
+    class."""
+    _ = await _ordinary_calls(tmp_path / "default")
     _ = await _ordinary_calls(tmp_path / "detail", usage_detail=True)
 
     default_lines = _usage_lines(tmp_path / "default")

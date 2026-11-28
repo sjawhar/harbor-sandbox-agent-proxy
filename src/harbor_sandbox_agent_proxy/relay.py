@@ -96,10 +96,12 @@ Attempts and answers: a transient failure is retried until the call has made
 ``RelayPolicy.max_attempts`` attempts in all (4 by default; 1 gives the caller every
 answer, a retryable one too). Under ``RelayPolicy.usage_detail``, a 502 or 504 the
 relay makes of a transport failure records that failure's class
-(``RelayCall.transport_failure``), each call records the declared model its route
-matched (``RelayCall.caller_model``), and each answer the upstream's id for it
-(``RelayCall.response_id``): a Messages stream's ``message_start`` id, kept even when
-the stream then fails, else a 2xx answer's own ``id``.
+(``RelayCall.transport_failure``), each call whose host route names the declared model
+it matched records it (``RelayCall.caller_model``; ``default_route`` names none), and
+each answer records the upstream's id for it (``RelayCall.response_id``): a Messages
+stream's ``message_start`` id, kept when the stream ends in an error event or fails to
+assemble, else a 2xx answer's own ``id``. A transport error after ``message_start``
+loses the id.
 Each forwarded call records the response headers of its final answer that
 ``RelayPolicy.recorded_response_headers`` names (``RelayCall.response_headers``); when
 those name ``retry-after``, the message of an error answer that carried one ends with
@@ -403,6 +405,14 @@ class RelayPolicy:
         )
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def _is_empty(value: object) -> bool:
+    return value == {}
+
+
 class RelayCall(pydantic.BaseModel):
     """One request/response pair the forwarder exchanged with the gateway, or refused.
 
@@ -425,13 +435,15 @@ class RelayCall(pydantic.BaseModel):
     (``RelayPolicy.recorded_response_headers``), keyed by lowercase name.
     ``transport_failure`` is the class of the transport failure a mapped ``502``/``504``
     stands for. ``response_id`` is the upstream's id for its answer: the id a Messages
-    stream's ``message_start`` named, read before the stream can fail (a gateway's cut
-    ends it in an error event whose body names no id), else a 2xx answer's ``id``.
-    ``caller_model``, ``transport_failure`` and ``response_id`` are recorded only under
-    ``RelayPolicy.usage_detail``. A record leaves each of these four out while it holds
-    its default, so a call that carries none of them serializes to the same bytes as
-    before they existed (the recorded-byte cap and a usage line's ``recorded_bytes``
-    count those bytes).
+    stream's ``message_start`` named, kept when the stream then ends in an error event
+    (a gateway's cut, whose body names no id) or fails to assemble, else a 2xx answer's
+    ``id``; a transport error after ``message_start`` loses it. ``caller_model``,
+    ``transport_failure`` and ``response_id`` are recorded only under
+    ``RelayPolicy.usage_detail``, and ``caller_model`` only when the host's route sets
+    it. A record leaves each of these four out while it holds its default
+    (``exclude_if``), so a call that carries none of them serializes to the same bytes,
+    at the same cost, as before they existed (the recorded-byte cap and a usage line's
+    ``recorded_bytes`` count those bytes).
     """
 
     model_config: ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(
@@ -453,29 +465,14 @@ class RelayCall(pydantic.BaseModel):
     authenticated: bool = True
     stripped: list[str] = []
     refused: str | None = None
-    caller_model: str | None = None
-    response_headers: dict[str, str] = {}
-    transport_failure: TransportFailure | None = None
-    response_id: str | None = None
-
-    @pydantic.model_serializer(mode="wrap")
-    def _leave_out_defaults(
-        self, handler: pydantic.SerializerFunctionWrapHandler
-    ) -> dict[str, object]:
-        data: dict[str, object] = handler(self)
-        for name in _LEFT_OUT_AT_DEFAULT:
-            if name in data and data[name] in (None, {}):
-                del data[name]
-        return data
-
-
-# The fields a record leaves out while they hold their defaults (``RelayCall``).
-_LEFT_OUT_AT_DEFAULT: Final = (
-    "caller_model",
-    "response_headers",
-    "transport_failure",
-    "response_id",
-)
+    caller_model: str | None = pydantic.Field(default=None, exclude_if=_is_none)
+    response_headers: dict[str, str] = pydantic.Field(
+        default_factory=dict, exclude_if=_is_empty
+    )
+    transport_failure: TransportFailure | None = pydantic.Field(
+        default=None, exclude_if=_is_none
+    )
+    response_id: str | None = pydantic.Field(default=None, exclude_if=_is_none)
 
 
 # Receives each call the relay exchanged or refused, as the call completes.
@@ -856,7 +853,8 @@ class _Call:
 class _Answer:
     """The final answer to one forwarded call: the upstream's, or the relay's own 502/504
     for a transport failure, with that failure's class. ``response_id`` is the id a
-    Messages stream's ``message_start`` named, kept when the stream then fails."""
+    Messages stream's ``message_start`` named, kept when the stream ends in an error
+    event or fails to assemble."""
 
     status: int
     body: pydantic.JsonValue
@@ -959,8 +957,9 @@ async def _send_stream(
     read to its completion and handed to ``assemble``; an assembly failure
     (``_StreamAssemblyError``) becomes the failed call its status implies, carrying no
     ``retry-after`` (the initial 2xx headers never had one). The events are kept as they
-    arrive, so a stream that fails after its ``message_start`` still names the
-    upstream's id for the answer.
+    arrive, so a stream that ends in an error event or fails to assemble after its
+    ``message_start`` still names the upstream's id for the answer; a transport error
+    while reading the stream raises out of this function, so its id is lost.
     """
     async with client.stream("POST", url, json=body, headers=headers) as response:
         if not (200 <= response.status_code < 300):
@@ -1195,7 +1194,21 @@ def _retry_delay(attempt: int, retry_after: str | None) -> float:
         seconds = _parse_retry_after(retry_after)
         if seconds is not None:
             return min(seconds, _MAX_RETRY_AFTER_SEC)
-    return min(_BASE_BACKOFF_SEC * (2.0**attempt), _MAX_BACKOFF_SEC)
+    return _backoff(attempt)
+
+
+def _backoff(attempt: int) -> float:
+    """The base backoff doubled once per earlier attempt, never above the cap.
+
+    The doubling stops as soon as it reaches the cap, so it takes a few steps at most and
+    never computes ``2.0**attempt``, which no float holds past attempt 1023.
+    """
+    delay = _BASE_BACKOFF_SEC
+    for _ in range(attempt):
+        if delay <= 0.0 or delay >= _MAX_BACKOFF_SEC:
+            break
+        delay *= 2.0
+    return min(delay, _MAX_BACKOFF_SEC)
 
 
 def _parse_retry_after(value: str) -> float | None:

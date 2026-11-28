@@ -420,16 +420,20 @@ class TrialRelay:
         """Count one call, pass its model event to the sink live, and append its token
         usage to usage.jsonl; keep no call or event in memory.
 
-        Under ``usage_detail`` the line also carries seven keys: ``caller_model``,
-        written only when a declaration names it, as ``model`` is; ``upstream_model``,
-        the name the host's route selected to send upstream, whatever it is, so a host
-        that rewrites the model keeps both names; ``response_headers``, only the headers
-        the config names; ``stop_reason`` and ``stop_category``, a Messages answer's
-        ``stop_reason`` and ``stop_details.category``; ``transport_failure``; and
-        ``response_id``, the upstream's id for its answer, kept when a stream it started
-        then failed.
-        Without it the line has the record-usage branch's keys and values; with no
-        response header named either, it is that branch's line byte for byte.
+        Under ``usage_detail`` a model call's line also carries seven keys (a refused
+        tool call's line does not): ``caller_model``, the declared model the host's route
+        names (``Route.caller_model``), written only when a declaration names it, as
+        ``model`` is; ``upstream_model``, the name the host's route selected to send
+        upstream, whatever it is, so a host that rewrites the model keeps both names;
+        ``response_headers``, only the headers the config names; ``stop_reason`` and
+        ``stop_category``, a Messages answer's ``stop_reason`` and
+        ``stop_details.category``; ``transport_failure``; and ``response_id``, the
+        upstream's id for its answer, kept when a stream it started ends in an error
+        event or fails to assemble.
+        With ``usage_detail`` false the line has the record-usage branch's keys; with no
+        response header named either, it is that branch's line, value for value and byte
+        for byte. A named header is kept in the call's record, so it grows the line's
+        ``recorded_bytes``.
         """
         self._counts[f"{call.phase}_calls"] += 1
         self._dropped_betas.update(

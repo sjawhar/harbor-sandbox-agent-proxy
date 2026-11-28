@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -928,7 +928,7 @@ requires-dist = [
     { name = "inspect-ai", specifier = ">=0.3.278" },
     { name = "mcp", marker = "extra == 'harbor'", specifier = ">=1.23.0" },
     { name = "openai", marker = "extra == 'providers'", specifier = ">=3.1.0" },
-    { name = "pydantic", specifier = ">=2" },
+    { name = "pydantic", specifier = ">=2.13" },
 ]
 provides-extras = ["harbor", "providers"]
 

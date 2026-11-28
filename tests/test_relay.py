@@ -1389,6 +1389,35 @@ async def test_one_attempt_returns_a_429_at_once_with_its_retry_after_in_the_mes
     assert (call.status, call.response_headers) == (429, {"retry-after": "600"})
 
 
+async def test_more_attempts_than_a_float_exponent_holds_wait_the_cap_and_return_the_error(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    """The backoff stops doubling at its cap, so a policy of more than 1,025 attempts
+    (past the attempt whose ``2.0**attempt`` no float holds) still waits at most the cap
+    between them, and gives the caller the last provider error, recorded once."""
+    monkeypatch.setattr(relay, "_BASE_BACKOFF_SEC", 1.0)
+    monkeypatch.setattr(relay, "_MAX_BACKOFF_SEC", 20.0)
+    attempts = 1_030
+    busy: _Json = {"error": {"type": "overloaded_error", "message": "busy"}}
+
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "m"},
+        _responds(503, busy),
+        policy=_policy(max_attempts=attempts),
+    )
+
+    assert len(outcome.recorder.requests) == attempts
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0] + [20.0] * (attempts - 6)
+    assert outcome.error == {
+        "status": 503,
+        "message": "generate_anthropic: gateway error (HTTP 503): busy",
+        "body": busy,
+    }
+    [call] = outcome.calls
+    assert (call.status, call.response) == (503, busy)
+
+
 async def test_the_default_policy_still_makes_four_attempts_and_adds_no_retry_after() -> (
     None
 ):

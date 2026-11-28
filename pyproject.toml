@@ -19,7 +19,7 @@ dependencies = [
     "anyio",
     "httpx",
     "inspect-ai>=0.3.278",
-    "pydantic>=2",
+    "pydantic>=2.13",
 ]
 
 [project.urls]
