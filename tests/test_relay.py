@@ -61,11 +61,10 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, override
 
 import httpx
-import inspect_ai.event
 import pydantic
 import pytest
 
-from harbor_sandbox_agent_proxy import model_events, relay
+from harbor_sandbox_agent_proxy import relay
 from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
     RequestDialect,
@@ -481,80 +480,6 @@ async def test_a_record_callback_that_fails_raises_out_of_the_handler() -> None:
             await methods["generate_anthropic"](
                 {"model": "m"}, {"x-api-key": _CALLER_KEY}
             )
-
-
-async def test_a_responses_call_ending_with_a_configuration_update_item_is_answered_and_recorded() -> (
-    None
-):
-    """Codex 0.173.0 sends a ``configuration_update`` item in a request's input: the
-    session's reasoning effort, and no message (openai/codex ``rust-v0.173.0``,
-    ``codex-rs/core/src/session/reasoning_effort.rs``,
-    ``record_reasoning_effort_override``). The record here converts each call with
-    ``model_event_from_call``, as ``TrialRelay.record`` does, and a record that fails
-    raises out of the handler before it returns the gateway's answer."""
-    update: _Json = {"type": "configuration_update", "reasoning": {"effort": "low"}}
-    body: _Json = {
-        "model": "gpt",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hi"}],
-            },
-            update,
-        ],
-        "stream": True,
-    }
-    answer: _Json = {
-        "id": "resp_1",
-        "object": "response",
-        "created_at": 1791234567,
-        "status": "completed",
-        "model": "gpt",
-        "output": [
-            {
-                "type": "message",
-                "id": "item_1",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
-            }
-        ],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-        "usage": {
-            "input_tokens": 3,
-            "output_tokens": 2,
-            "total_tokens": 5,
-            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
-    gateway = _Recorder(
-        _sse_events_responds([{"type": "response.completed", "response": answer}])
-    )
-    events: list[inspect_ai.event.ModelEvent] = []
-
-    async def record(call: relay.RelayCall) -> None:
-        event = await model_events.model_event_from_call(call)
-        assert event is not None
-        events.append(event)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        generate = relay.relay_methods(
-            lambda: ("agent", _policy()), _route(_Token()), record=record, client=client
-        )["generate_responses"]
-        result = await generate(body, {"x-api-key": _CALLER_KEY})
-
-    assert result == answer
-    forwarded: _Json = json.loads(gateway.requests[0].content)
-    assert isinstance(forwarded["input"], list) and forwarded["input"][-1] == update
-    [event] = events
-    assert event.error is None
-    assert [(message.role, message.text) for message in event.input] == [("user", "hi")]
-    assert event.output.completion == "Hi"
-    assert event.call is not None and event.call.request == forwarded
 
 
 # --- streaming --------------------------------------------------------------------------

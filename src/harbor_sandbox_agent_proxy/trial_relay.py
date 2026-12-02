@@ -98,6 +98,7 @@ class TrialRelay:
     _answered_agent_events: list[inspect_ai.event.ModelEvent] = dataclasses.field(
         default_factory=list
     )
+    _unconverted_agent_calls: list[str] = dataclasses.field(default_factory=list)
     _checked_conversation: list[inspect_ai.model.ChatMessage] | None = None
     _proxy_task: asyncio.Task[None] | None = None
     _proxy_stop: asyncio.Event | None = None
@@ -172,6 +173,15 @@ class TrialRelay:
         self.verifier_key = mint_caller_key()
         self._caller_keys.add(self.verifier_key)
         selected = self._selector.selected
+        unconverted = self._unconverted_agent_calls
+        if unconverted:
+            self.refusal_reason = (
+                f"the relay could not convert {len(unconverted)} answered agent "
+                + "call(s), so the conversation it selects could leave them out; the "
+                + f"first: {unconverted[0]}"
+            )
+            self.verifier_conversation = {"refused": self.refusal_reason}
+            return
         if self._answered_agent_calls == 0 or selected is None:
             self.refusal_reason = (
                 "the agent made no answered model call through the relay"
@@ -386,20 +396,22 @@ class TrialRelay:
                 return
             if event.error is not None:
                 self._counts["failed_calls"] += 1
-            if (
-                self.phase == "agent"
-                and call.phase == "agent"
-                and _answered(call, event)
-            ):
-                if self._answered_agent_events:
-                    for tool_event in model_events.tool_events_between(
-                        self._answered_agent_events[-1], event.input
-                    ):
-                        self.events.append(tool_event)
-                        await self.sink.record(tool_event)
-                self._selector.observe(event.input, event.output)
-                self._answered_agent_events.append(event)
-                self._answered_agent_calls += 1
+            if self.phase == "agent" and call.phase == "agent" and _answered(call):
+                if event.error is not None:
+                    # The agent got this answer, but a body of the call did not convert
+                    # (`model_events.model_event_from_call`), so the selector never sees
+                    # it: `end_agent_phase` refuses the verifier's conversation for it.
+                    self._unconverted_agent_calls.append(event.error)
+                else:
+                    if self._answered_agent_events:
+                        for tool_event in model_events.tool_events_between(
+                            self._answered_agent_events[-1], event.input
+                        ):
+                            self.events.append(tool_event)
+                            await self.sink.record(tool_event)
+                    self._selector.observe(event.input, event.output)
+                    self._answered_agent_events.append(event)
+                    self._answered_agent_calls += 1
             self.events.append(event)
             await self.sink.record(event)
         except Exception as error:
@@ -461,8 +473,14 @@ def phase_guarded_tool(
     ).as_tool()
 
 
-def _answered(call: RelayCall, event: inspect_ai.event.ModelEvent) -> bool:
-    return call.status is not None and 200 <= call.status < 300 and event.error is None
+def _answered(call: RelayCall) -> bool:
+    """Whether the agent got the gateway's answer: the forwarder returns only a 2xx object
+    body as one (`relay._Call.forward`)."""
+    return (
+        call.status is not None
+        and 200 <= call.status < 300
+        and isinstance(call.response, dict)
+    )
 
 
 def _assistant_key(message: inspect_ai.model.ChatMessageAssistant) -> str:

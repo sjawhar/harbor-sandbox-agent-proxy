@@ -45,16 +45,22 @@ RELAY_METADATA_KEY: Final = "sandbox_agent_proxy"
 
 
 class ModelCallConversionError(ValueError):
-    """A relayed body is not the provider shape its method names, or holds an item
-    Inspect's converter does not convert."""
+    """A relayed body is not the provider shape its method names."""
 
 
 # What a converter raises on a body it cannot read: pydantic's ValidationError is a
-# ValueError. A missing provider SDK (Inspect's PrerequisiteError) is not among them: that
-# is a broken runner, and it propagates. Nor is a RuntimeError: where Inspect's converter
-# raises one for an item it does not convert, the call site raises
-# ModelCallConversionError from it (`_anthropic_request`, `_responses_request`).
+# ValueError. `model_event_from_call` also catches the RuntimeError that Inspect's request
+# converters raise for an item they do not convert. A missing provider SDK (Inspect's
+# PrerequisiteError) is neither: that is a broken runner, and it propagates.
 _CONVERSION_ERRORS = (ValueError, TypeError, KeyError)
+
+# How much of a conversion error's text an errored event keeps: its start names what did
+# not convert. Inspect's message for a content part or block it does not convert holds
+# all of it (inspect_ai/model/_openai_responses.py,
+# `content_from_response_input_content_param`;
+# inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`), and an
+# errored event holds its error twice (`ModelEvent.error` and `ModelOutput.error`).
+_CONVERSION_ERROR_CHARS = 500
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,19 +112,24 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
         return None
     latency = call.latency_ms / 1000.0
     failure = _call_error(call)
+    # Inspect's request converters raise RuntimeError for an item they do not convert
+    # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`;
+    # inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`).
+    # PrerequisiteError (a missing SDK) subclasses Exception, not RuntimeError
+    # (inspect_ai/_util/error.py), so it still propagates.
     try:
         request = await _convert_request(call)
-    except _CONVERSION_ERRORS as error:
+    except (*_CONVERSION_ERRORS, RuntimeError) as error:
         request = _NO_REQUEST
         if failure is None:
-            failure = f"{call.method}: the request cannot be converted: {type(error).__name__}: {error}"
+            failure = f"{call.method}: the request cannot be converted: {type(error).__name__}: {str(error)[:_CONVERSION_ERROR_CHARS]}"
     output: inspect_ai.model.ModelOutput | None = None
     answer = _answer(call)
     if failure is None and answer is not None:
         try:
             output = await _convert_response(call, answer)
         except _CONVERSION_ERRORS as error:
-            failure = f"{call.method}: the response cannot be converted: {type(error).__name__}: {error}"
+            failure = f"{call.method}: the response cannot be converted: {type(error).__name__}: {str(error)[:_CONVERSION_ERROR_CHARS]}"
     if output is None:
         output = inspect_ai.model.ModelOutput(
             model=call.model or "", choices=[], error=failure
@@ -290,16 +301,7 @@ async def _anthropic_request(body: Mapping[str, pydantic.JsonValue]) -> _Request
         inspect_ai.model.ChatMessageSystem(content=text)
         for text in _anthropic_system(body.get("system"))
     ]
-    try:
-        messages = await inspect_ai.model.messages_from_anthropic(raw_messages)
-    except RuntimeError as error:
-        # Inspect raises RuntimeError for a message role, a user content block or a block
-        # inside a tool result that it does not convert
-        # (inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`
-        # and the block converter it calls).
-        raise ModelCallConversionError(
-            f"Inspect does not convert the Anthropic messages: {error}"
-        ) from error
+    messages = await inspect_ai.model.messages_from_anthropic(raw_messages)
     tools: list[inspect_ai.tool.ToolInfo] = []
     for tool in _objects(body.get("tools")):
         name = _required_str(tool, "name")
@@ -392,21 +394,11 @@ async def _responses_request(
             )
         else:
             tools.append(_tool(_str(tool.get("name")) or kind, f"{kind} tool", None))
-    try:
-        messages = await inspect_ai.model.messages_from_openai_responses(
-            items, model=model
-        )
-    except RuntimeError as error:
-        # Inspect raises RuntimeError for an input item type it does not convert
-        # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`)
-        # and for a message content part it does not convert
-        # (inspect_ai/model/_openai_responses.py,
-        # `content_from_response_input_content_param`).
-        raise ModelCallConversionError(
-            f"Inspect does not convert the Responses input: {error}"
-        ) from error
     return _Request(
-        messages=[*system, *messages],
+        messages=[
+            *system,
+            *await inspect_ai.model.messages_from_openai_responses(items, model=model),
+        ],
         tools=tools,
         tool_choice=_openai_tool_choice(body.get("tool_choice"), tools),
         config=inspect_ai.model.GenerateConfig(

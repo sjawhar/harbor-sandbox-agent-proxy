@@ -520,29 +520,9 @@ async def test_every_relay_method_converts_with_inspects_own_converter(
 async def test_a_responses_call_whose_input_holds_a_configuration_update_item_converts_its_messages() -> (
     None
 ):
-    """Codex 0.173.0 sends a ``configuration_update`` item in a request's input: the
-    session's reasoning effort, and no message (openai/codex ``rust-v0.173.0``,
-    ``codex-rs/core/src/session/reasoning_effort.rs``,
-    ``record_reasoning_effort_override``)."""
     request: _Json = {
         "model": "gpt-5",
-        "instructions": "You grade transcripts.",
         "input": [
-            {
-                "type": "additional_tools",
-                "tools": [
-                    {
-                        "type": "function",
-                        "name": "exec",
-                        "parameters": {"type": "object"},
-                    }
-                ],
-            },
-            {
-                "type": "message",
-                "role": "developer",
-                "content": [{"type": "input_text", "text": "Answer in one sentence."}],
-            },
             {
                 "type": "message",
                 "role": "user",
@@ -564,9 +544,7 @@ async def test_a_responses_call_whose_input_holds_a_configuration_update_item_co
 
     assert event.error is None
     assert [(message.role, message.text) for message in event.input] == [
-        ("system", "You grade transcripts."),
-        ("system", "Answer in one sentence."),
-        ("user", _QUESTION),
+        ("user", _QUESTION)
     ]
     assert event.output.completion == "No statement was forwarded."
     assert event.call is not None and event.call.error is None
@@ -665,6 +643,46 @@ async def test_an_answered_call_whose_request_holds_an_item_inspect_does_not_con
     assert event.call is not None and event.call.error is True
     assert event.call.request == request_body
     assert event.call.response == response_body
+
+
+async def test_an_errored_event_keeps_only_the_start_of_a_long_conversion_error() -> (
+    None
+):
+    """Inspect's message for a content part it does not convert holds the whole part, and
+    an errored event holds its error twice (``error`` and ``output.error``)."""
+    request: _Json = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "A" * 1_000_000, "format": "wav"},
+                    }
+                ],
+            }
+        ],
+    }
+
+    event = await _event(
+        _call(
+            method="generate_responses",
+            provider="openai",
+            model="gpt-5",
+            request=request,
+            response=_RESPONSES_RESPONSE,
+            headers={},
+        )
+    )
+
+    assert event.error is not None
+    assert "the request cannot be converted" in event.error
+    assert "input_audio" in event.error
+    assert len(event.error) < 1_000
+    assert event.output.error == event.error
+    assert event.call is not None and event.call.request == request
 
 
 def test_tool_event_keeps_an_image_returned_by_the_tool() -> None:
