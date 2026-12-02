@@ -517,6 +517,156 @@ async def test_every_relay_method_converts_with_inspects_own_converter(
     assert event.error is None
 
 
+async def test_a_responses_call_whose_input_holds_a_configuration_update_item_converts_its_messages() -> (
+    None
+):
+    """Codex 0.173.0 sends a ``configuration_update`` item in a request's input: the
+    session's reasoning effort, and no message (openai/codex ``rust-v0.173.0``,
+    ``codex-rs/core/src/session/reasoning_effort.rs``,
+    ``record_reasoning_effort_override``)."""
+    request: _Json = {
+        "model": "gpt-5",
+        "instructions": "You grade transcripts.",
+        "input": [
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec",
+                        "parameters": {"type": "object"},
+                    }
+                ],
+            },
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Answer in one sentence."}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": _QUESTION}],
+            },
+            {"type": "configuration_update", "reasoning": {"effort": "low"}},
+        ],
+    }
+    call = _call(
+        method="generate_responses",
+        provider="openai",
+        model="gpt-5",
+        request=request,
+        response=_RESPONSES_RESPONSE,
+        headers={},
+    )
+
+    event = await _event(call)
+
+    assert event.error is None
+    assert [(message.role, message.text) for message in event.input] == [
+        ("system", "You grade transcripts."),
+        ("system", "Answer in one sentence."),
+        ("user", _QUESTION),
+    ]
+    assert event.output.completion == "No statement was forwarded."
+    assert event.call is not None and event.call.error is None
+    assert event.call.request == request
+    assert event.call.response == _RESPONSES_RESPONSE
+
+
+@pytest.mark.parametrize(
+    ("method", "provider", "model", "request_body", "response_body", "unconverted"),
+    [
+        pytest.param(
+            "generate_responses",
+            "openai",
+            "gpt-5",
+            {
+                "model": "gpt-5",
+                "input": [
+                    {"role": "user", "content": _QUESTION},
+                    {"type": "item_reference", "id": "rs_68e2b0c0"},
+                ],
+            },
+            _RESPONSES_RESPONSE,
+            "item_reference",
+            id="responses-input-item",
+        ),
+        pytest.param(
+            "generate_anthropic",
+            "anthropic",
+            "claude-sonnet-4-5",
+            {
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "messages": [
+                    {"role": "user", "content": _QUESTION},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_01",
+                                "name": "find_tools",
+                                "input": {"query": "statements"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_01",
+                                "content": [
+                                    {
+                                        "type": "tool_reference",
+                                        "tool_name": "forward_statement",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            },
+            _ANTHROPIC_RESPONSE,
+            "tool_reference",
+            id="anthropic-tool-result-block",
+        ),
+    ],
+)
+async def test_an_answered_call_whose_request_holds_an_item_inspect_does_not_convert_is_an_errored_event(
+    method: str,
+    provider: str,
+    model: str,
+    request_body: _Json,
+    response_body: _Json,
+    unconverted: str,
+) -> None:
+    """Inspect's request converters raise ``RuntimeError`` for an item they do not
+    convert. The gateway answered the call, so it is an errored event that keeps both
+    bodies, not a record that fails."""
+    event = await _event(
+        _call(
+            method=method,
+            provider=provider,
+            model=model,
+            request=request_body,
+            response=response_body,
+            headers={},
+        )
+    )
+
+    assert event.error is not None
+    assert "the request cannot be converted" in event.error
+    assert unconverted in event.error
+    assert event.input == []
+    assert event.output.choices == []
+    assert event.call is not None and event.call.error is True
+    assert event.call.request == request_body
+    assert event.call.response == response_body
+
+
 def test_tool_event_keeps_an_image_returned_by_the_tool() -> None:
     """Collapsing the tool message to text would drop the screenshot a reader must show."""
     tool_call = inspect_ai.tool.ToolCall(

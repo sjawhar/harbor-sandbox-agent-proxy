@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Keeps one payload-free terminal receipt per phase when the recorded-byte cap refuses a call, including when payload recording is exhausted, and includes it in the JSON outcome.
+- Records a Responses call whose input holds the `configuration_update` item that Codex 0.173.0 sends, by leaving that item out of the event's converted messages, and records a Responses or Anthropic request that holds an item Inspect does not convert as an errored event. Before, either failed the record, and the handler raised instead of returning the gateway's answer.
 
 ## 0.1.2
 

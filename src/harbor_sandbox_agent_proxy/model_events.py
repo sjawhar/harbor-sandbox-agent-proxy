@@ -45,12 +45,15 @@ RELAY_METADATA_KEY: Final = "sandbox_agent_proxy"
 
 
 class ModelCallConversionError(ValueError):
-    """A relayed body is not the provider shape its method names."""
+    """A relayed body is not the provider shape its method names, or holds an item
+    Inspect's converter does not convert."""
 
 
 # What a converter raises on a body it cannot read: pydantic's ValidationError is a
 # ValueError. A missing provider SDK (Inspect's PrerequisiteError) is not among them: that
-# is a broken runner, and it propagates.
+# is a broken runner, and it propagates. Nor is a RuntimeError: where Inspect's converter
+# raises one for an item it does not convert, the call site raises
+# ModelCallConversionError from it (`_anthropic_request`, `_responses_request`).
 _CONVERSION_ERRORS = (ValueError, TypeError, KeyError)
 
 
@@ -287,7 +290,16 @@ async def _anthropic_request(body: Mapping[str, pydantic.JsonValue]) -> _Request
         inspect_ai.model.ChatMessageSystem(content=text)
         for text in _anthropic_system(body.get("system"))
     ]
-    messages = await inspect_ai.model.messages_from_anthropic(raw_messages)
+    try:
+        messages = await inspect_ai.model.messages_from_anthropic(raw_messages)
+    except RuntimeError as error:
+        # Inspect raises RuntimeError for a message role, a user content block or a block
+        # inside a tool result that it does not convert
+        # (inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`
+        # and the block converter it calls).
+        raise ModelCallConversionError(
+            f"Inspect does not convert the Anthropic messages: {error}"
+        ) from error
     tools: list[inspect_ai.tool.ToolInfo] = []
     for tool in _objects(body.get("tools")):
         name = _required_str(tool, "name")
@@ -350,7 +362,15 @@ async def _responses_request(
     if isinstance(raw_input, str):
         items: list[ResponseInputItemParam] = [{"role": "user", "content": raw_input}]
     elif _is_response_items(raw_input):
-        items = raw_input
+        # A `configuration_update` item is a client's settings, not a message: Codex
+        # records one that carries the session's reasoning effort (openai/codex
+        # rust-v0.173.0, codex-rs/core/src/session/reasoning_effort.rs,
+        # `record_reasoning_effort_override`). It is left out of the conversion, as
+        # Inspect's converter itself leaves out an `additional_tools` item
+        # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`).
+        items = [
+            item for item in raw_input if item.get("type") != "configuration_update"
+        ]
     else:
         raise ModelCallConversionError("Responses request holds no input")
     instructions = body.get("instructions")
@@ -372,11 +392,21 @@ async def _responses_request(
             )
         else:
             tools.append(_tool(_str(tool.get("name")) or kind, f"{kind} tool", None))
+    try:
+        messages = await inspect_ai.model.messages_from_openai_responses(
+            items, model=model
+        )
+    except RuntimeError as error:
+        # Inspect raises RuntimeError for an input item type it does not convert
+        # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`)
+        # and for a message content part it does not convert
+        # (inspect_ai/model/_openai_responses.py,
+        # `content_from_response_input_content_param`).
+        raise ModelCallConversionError(
+            f"Inspect does not convert the Responses input: {error}"
+        ) from error
     return _Request(
-        messages=[
-            *system,
-            *await inspect_ai.model.messages_from_openai_responses(items, model=model),
-        ],
+        messages=[*system, *messages],
         tools=tools,
         tool_choice=_openai_tool_choice(body.get("tool_choice"), tools),
         config=inspect_ai.model.GenerateConfig(
