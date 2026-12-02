@@ -292,6 +292,7 @@ async def test_a_claude_code_trials_granted_call_is_refused_outside_the_agents_t
         "verifier_calls": 0,
         "failed_calls": 0,
         "refused_calls": 0,
+        "unconverted_calls": 0,
     }
 
 

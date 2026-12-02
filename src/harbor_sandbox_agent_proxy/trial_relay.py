@@ -86,6 +86,7 @@ class TrialRelay:
             "verifier_calls": 0,
             "failed_calls": 0,
             "refused_calls": 0,
+            "unconverted_calls": 0,
         }
     )
     _dropped_betas: set[str] = dataclasses.field(default_factory=set)
@@ -98,7 +99,11 @@ class TrialRelay:
     _answered_agent_events: list[inspect_ai.event.ModelEvent] = dataclasses.field(
         default_factory=list
     )
-    _unconverted_agent_calls: list[str] = dataclasses.field(default_factory=list)
+    # Each answered agent call whose event did not convert: its index in `calls`, its
+    # method and the type of the converter's error.
+    _unconverted_agent_calls: list[tuple[int, str, str | None]] = dataclasses.field(
+        default_factory=list
+    )
     _checked_conversation: list[inspect_ai.model.ChatMessage] | None = None
     _proxy_task: asyncio.Task[None] | None = None
     _proxy_stop: asyncio.Event | None = None
@@ -173,12 +178,13 @@ class TrialRelay:
         self.verifier_key = mint_caller_key()
         self._caller_keys.add(self.verifier_key)
         selected = self._selector.selected
-        unconverted = self._unconverted_agent_calls
-        if unconverted:
+        if self._unconverted_agent_calls:
+            index, method, error_type = self._unconverted_agent_calls[0]
             self.refusal_reason = (
-                f"the relay could not convert {len(unconverted)} answered agent "
-                + "call(s), so the conversation it selects could leave them out; the "
-                + f"first: {unconverted[0]}"
+                f"the relay could not convert {len(self._unconverted_agent_calls)} "
+                + "answered agent call(s), so the conversation it selects could leave "
+                + f"them out; the first is calls[{index}], a {method} call whose "
+                + f"conversion raised {error_type}"
             )
             self.verifier_conversation = {"refused": self.refusal_reason}
             return
@@ -382,6 +388,9 @@ class TrialRelay:
 
     async def record(self, call: RelayCall) -> None:
         """Append one call and its Inspect events, preserving the first sink failure."""
+        # Its index is taken at the append: calls of concurrent requests may be appended
+        # while this one's events are converted.
+        index = len(self.calls)
         self.calls.append(call)
         self._counts[f"{call.phase}_calls"] += 1
         self._dropped_betas.update(
@@ -394,14 +403,26 @@ class TrialRelay:
             if event is None:
                 self._counts["refused_calls"] += 1
                 return
-            if event.error is not None:
+            # The caller got the gateway's answer by the rule the event conversion reads
+            # too (`model_events.answered_body`), so an errored event of such a call is
+            # one whose request or response did not convert.
+            answered = model_events.answered_body(call) is not None
+            unconverted = answered and event.error is not None
+            if unconverted:
+                self._counts["unconverted_calls"] += 1
+            elif event.error is not None:
                 self._counts["failed_calls"] += 1
-            if self.phase == "agent" and call.phase == "agent" and _answered(call):
-                if event.error is not None:
-                    # The agent got this answer, but a body of the call did not convert
-                    # (`model_events.model_event_from_call`), so the selector never sees
-                    # it: `end_agent_phase` refuses the verifier's conversation for it.
-                    self._unconverted_agent_calls.append(event.error)
+            if self.phase == "agent" and call.phase == "agent" and answered:
+                if unconverted:
+                    # The selector never sees this call, so `end_agent_phase` refuses
+                    # the verifier's conversation for it.
+                    self._unconverted_agent_calls.append(
+                        (
+                            index,
+                            call.method,
+                            model_events.conversion_error_type(event),
+                        )
+                    )
                 else:
                     if self._answered_agent_events:
                         for tool_event in model_events.tool_events_between(
@@ -471,16 +492,6 @@ def phase_guarded_tool(
         max_output=inner.max_output,
         options=inner.options,
     ).as_tool()
-
-
-def _answered(call: RelayCall) -> bool:
-    """Whether the agent got the gateway's answer: the forwarder returns only a 2xx object
-    body as one (`relay._Call.forward`)."""
-    return (
-        call.status is not None
-        and 200 <= call.status < 300
-        and isinstance(call.response, dict)
-    )
 
 
 def _assistant_key(message: inspect_ai.model.ChatMessageAssistant) -> str:

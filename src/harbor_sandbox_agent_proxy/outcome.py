@@ -31,6 +31,12 @@ class RelayOutcome:
     Relay mode owns the recorded sandbox proxy calls and selected conversation. A
     runner-loop agent has no sandbox proxy; its host-side trajectory is retained
     separately, before Harbor synchronizes the trial directory.
+
+    ``counts`` holds ``agent_calls`` and ``verifier_calls`` (the recorded calls of each
+    phase), ``refused_calls`` (a refused caller, which has no event),
+    ``unconverted_calls`` (a call whose caller got the gateway's answer, but whose request
+    or response does not convert) and ``failed_calls`` (every other call with an errored
+    event).
     """
 
     mode: Literal["relay", "runner-loop"]

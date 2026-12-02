@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Keeps one payload-free terminal receipt per phase when the recorded-byte cap refuses a call, including when payload recording is exhausted, and includes it in the JSON outcome.
-- Records a Responses call whose input holds the `configuration_update` item that Codex 0.173.0 sends, by leaving that item out of the event's converted messages, and records a request that holds an item Inspect's request converter rejects as an errored event, whose error keeps the first 500 characters of the converter's message. Before, either failed the record, and the handler raised instead of returning the gateway's answer; now the agent gets the answer, and an answered agent call that does not convert refuses the verifier's conversation, with the conversion error in `refusal_reason`.
+- Records a Responses call whose input holds the `configuration_update` item that Codex 0.173.0 sends, by leaving that item out of the event's converted messages, and records a request that holds an item Inspect's request converter rejects as an errored event. Before, either failed the record, and the handler raised instead of returning the gateway's answer; now the agent gets the answer. The event of an answered call whose request or response does not convert keeps the first 500 characters of the converter's message, and its relay metadata names the error's type (`conversion_error_type`). Such a call, in either phase, counts in the new `unconverted_calls` count instead of `failed_calls`, and in the agent's phase it refuses the verifier's conversation: `refusal_reason` names the call (its method, its index in the outcome's `calls` and the error's type), not the converter's message.
 
 ## 0.1.2
 
