@@ -101,7 +101,7 @@ class TrialRelay:
     )
     # Each answered agent call whose event did not convert: its index in `calls`, its
     # method and the type of the converter's error.
-    _unconverted_agent_calls: list[tuple[int, str, str | None]] = dataclasses.field(
+    _unconverted_agent_calls: list[tuple[int, str, str]] = dataclasses.field(
         default_factory=list
     )
     _checked_conversation: list[inspect_ai.model.ChatMessage] | None = None
@@ -404,24 +404,20 @@ class TrialRelay:
                 self._counts["refused_calls"] += 1
                 return
             # The caller got the gateway's answer by the rule the event conversion reads
-            # too (`model_events.answered_body`), so an errored event of such a call is
-            # one whose request or response did not convert.
+            # too (`model_events.answered_body`); the conversion names the error type of
+            # such a call whose request or response did not convert.
             answered = model_events.answered_body(call) is not None
-            unconverted = answered and event.error is not None
-            if unconverted:
+            error_type = model_events.conversion_error_type(event)
+            if error_type is not None:
                 self._counts["unconverted_calls"] += 1
             elif event.error is not None:
                 self._counts["failed_calls"] += 1
             if self.phase == "agent" and call.phase == "agent" and answered:
-                if unconverted:
+                if error_type is not None:
                     # The selector never sees this call, so `end_agent_phase` refuses
                     # the verifier's conversation for it.
                     self._unconverted_agent_calls.append(
-                        (
-                            index,
-                            call.method,
-                            model_events.conversion_error_type(event),
-                        )
+                        (index, call.method, error_type)
                     )
                 else:
                     if self._answered_agent_events:

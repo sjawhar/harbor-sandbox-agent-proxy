@@ -36,7 +36,8 @@ class RelayOutcome:
     phase), ``refused_calls`` (a refused caller, which has no event),
     ``unconverted_calls`` (a call whose caller got the gateway's answer, but whose request
     or response does not convert) and ``failed_calls`` (every other call with an errored
-    event).
+    event). ``answered_agent_calls`` counts the answered agent calls whose event converted:
+    the calls the conversation selector saw, so it leaves out each unconverted call.
     """
 
     mode: Literal["relay", "runner-loop"]
