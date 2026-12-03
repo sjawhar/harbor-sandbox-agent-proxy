@@ -55,10 +55,9 @@ class ModelCallConversionError(ValueError):
 
 
 # What a converter raises on a body it cannot read: pydantic's ValidationError is a
-# ValueError. `model_event_from_call` also catches the RuntimeError that Inspect's request
-# converters raise for an item they do not convert. A missing provider SDK (Inspect's
-# PrerequisiteError) is neither: that is a broken runner, and it propagates.
+# ValueError.
 _CONVERSION_ERRORS = (ValueError, TypeError, KeyError)
+_REQUEST_CONVERSION_ERRORS = (*_CONVERSION_ERRORS, RuntimeError)
 
 # How much of a conversion error's text an errored event keeps: its start names what did
 # not convert. Inspect's message for a content part or block it does not convert holds
@@ -126,7 +125,7 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
     # (inspect_ai/_util/error.py), so it still propagates.
     try:
         request = await _convert_request(call)
-    except (*_CONVERSION_ERRORS, RuntimeError) as error:
+    except _REQUEST_CONVERSION_ERRORS as error:
         request = _NO_REQUEST
         if failure is None:
             failure = _conversion_failure(call, "request", error)

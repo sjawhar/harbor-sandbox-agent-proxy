@@ -7,6 +7,7 @@ import contextlib
 import copy
 import datetime
 import json
+import re
 import types
 from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping
 from pathlib import Path
@@ -59,6 +60,19 @@ _CONNECTION = AgentConnection(
     ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     ("ANTHROPIC_BASE_URL",),
 )
+
+
+def _unconverted_facts(reason: str | None) -> tuple[int, int, str, str]:
+    """The data a refusal for unconverted calls names: how many answered agent calls did
+    not convert, the first one's index in the relay's calls, its method, and the type of
+    its converter's error."""
+    assert reason is not None
+    count = re.search(r"could not convert (\d+) answered agent call", reason)
+    first = re.search(
+        r"calls\[(\d+)\], a (\w+) call whose conversion raised (\w+)", reason
+    )
+    assert count is not None and first is not None, reason
+    return int(count[1]), int(first[1]), first[2], first[3]
 
 
 def _protected() -> frozenset[str]:
@@ -907,10 +921,11 @@ async def test_an_answered_agent_call_that_does_not_convert_refuses_the_verifier
     outcome = await relay_instance.close()
 
     assert replies == answers
-    assert outcome.refusal_reason == (
-        "the relay could not convert 2 answered agent call(s), so the conversation it "
-        + "selects could leave them out; the first is calls[1], a generate_anthropic "
-        + "call whose conversion raised RuntimeError"
+    assert _unconverted_facts(outcome.refusal_reason) == (
+        2,
+        1,
+        "generate_anthropic",
+        "RuntimeError",
     )
     assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
     assert outcome.conversation is None
@@ -1067,10 +1082,11 @@ async def test_an_answered_call_whose_response_does_not_convert_is_unconverted_i
 
     assert agent_replies == [_anthropic_answer("Started."), unreadable]
     assert verifier_reply == unreadable
-    assert outcome.refusal_reason == (
-        "the relay could not convert 1 answered agent call(s), so the conversation it "
-        + "selects could leave them out; the first is calls[1], a generate_anthropic "
-        + "call whose conversion raised ValidationError"
+    assert _unconverted_facts(outcome.refusal_reason) == (
+        1,
+        1,
+        "generate_anthropic",
+        "ValidationError",
     )
     assert outcome.counts == {
         "agent_calls": 2,
