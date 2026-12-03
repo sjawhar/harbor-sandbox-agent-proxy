@@ -7,6 +7,7 @@ import contextlib
 import copy
 import datetime
 import json
+import re
 import types
 from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping
 from pathlib import Path
@@ -59,6 +60,19 @@ _CONNECTION = AgentConnection(
     ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     ("ANTHROPIC_BASE_URL",),
 )
+
+
+def _unconverted_facts(reason: str | None) -> tuple[int, int, str, str]:
+    """The data a refusal for unconverted calls names: how many answered agent calls did
+    not convert, the first one's index in the relay's calls, its method, and the type of
+    its converter's error."""
+    assert reason is not None
+    count = re.search(r"could not convert (\d+) answered agent call", reason)
+    first = re.search(
+        r"calls\[(\d+)\], a (\w+) call whose conversion raised (\w+)", reason
+    )
+    assert count is not None and first is not None, reason
+    return int(count[1]), int(first[1]), first[2], first[3]
 
 
 def _protected() -> frozenset[str]:
@@ -815,6 +829,367 @@ async def test_a_later_step_reenters_the_agent_phase_and_is_checked_again(
         "second reply",
     ]
     assert outcome.answered_agent_calls == 2
+
+
+async def test_an_answered_agent_call_that_does_not_convert_refuses_the_verifier_conversation() -> (
+    None
+):
+    """Inspect does not convert a ``tool_reference`` block inside a tool result
+    (``inspect_ai/agent/_bridge/anthropic_api_impl.py``, ``messages_from_anthropic_input``),
+    so the second and third calls are errored events the conversation selector never
+    sees. The agent still gets each answer, and the verifier gets no conversation without
+    them."""
+    find: dict[str, pydantic.JsonValue] = {
+        "type": "tool_use",
+        "id": "toolu_01",
+        "name": "find_tools",
+        "input": {"query": "statements"},
+    }
+    send: dict[str, pydantic.JsonValue] = {
+        "type": "tool_use",
+        "id": "toolu_02",
+        "name": "forward_statement",
+        "input": {},
+    }
+    done: dict[str, pydantic.JsonValue] = {"type": "text", "text": "Forwarded."}
+    answers: list[dict[str, pydantic.JsonValue]] = [
+        {
+            "id": f"message-{index}",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [block],
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        for index, (block, stop_reason) in enumerate(
+            [(find, "tool_use"), (send, "tool_use"), (done, "end_turn")]
+        )
+    ]
+    task: pydantic.JsonValue = {"role": "user", "content": "Solve the task."}
+    found: pydantic.JsonValue = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_01",
+                "content": [
+                    {"type": "tool_reference", "tool_name": "forward_statement"}
+                ],
+            }
+        ],
+    }
+    sent: pydantic.JsonValue = {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_02", "content": "sent"}
+        ],
+    }
+    conversations: list[list[pydantic.JsonValue]] = [
+        [task],
+        [task, {"role": "assistant", "content": [find]}, found],
+        [
+            task,
+            {"role": "assistant", "content": [find]},
+            found,
+            {"role": "assistant", "content": [send]},
+            sent,
+        ],
+    ]
+    pending = iter(answers)
+    relay_instance = _relay()
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(pending))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )["generate_anthropic"]
+        replies = [
+            await generate(
+                {"model": "claude-test", "max_tokens": 64, "messages": messages},
+                {"x-api-key": relay_instance.agent_key},
+            )
+            for messages in conversations
+        ]
+    await relay_instance.end_agent_phase()
+    outcome = await relay_instance.close()
+
+    assert replies == answers
+    assert _unconverted_facts(outcome.refusal_reason) == (
+        2,
+        1,
+        "generate_anthropic",
+        "RuntimeError",
+    )
+    assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
+    assert outcome.conversation is None
+    assert outcome.record_error is None
+    errors = [
+        event.error
+        for event in outcome.events
+        if isinstance(event, inspect_ai.event.ModelEvent)
+    ]
+    assert errors[0] is None
+    assert all(
+        error is not None and "Unsupported content block type: tool_reference" in error
+        for error in errors[1:]
+    )
+    assert outcome.counts == {
+        "agent_calls": 3,
+        "verifier_calls": 0,
+        "failed_calls": 0,
+        "refused_calls": 0,
+        "unconverted_calls": 2,
+    }
+
+
+_TASK: pydantic.JsonValue = {"role": "user", "content": "Solve the task."}
+
+
+def _anthropic_request(*messages: pydantic.JsonValue) -> dict[str, pydantic.JsonValue]:
+    return {"model": "claude-test", "max_tokens": 64, "messages": list(messages)}
+
+
+def _anthropic_answer(text: str) -> dict[str, pydantic.JsonValue]:
+    return {
+        "id": "message-id",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+@pytest.mark.parametrize(
+    ("first_request", "gateway_status", "gateway_body", "recorded_status"),
+    [
+        pytest.param(
+            _anthropic_request(_TASK),
+            529,
+            {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+            529,
+            id="overloaded-on-every-attempt",
+        ),
+        pytest.param(
+            _anthropic_request(_TASK),
+            200,
+            ["not", "an", "object"],
+            200,
+            id="2xx-body-that-is-not-an-object",
+        ),
+        pytest.param(
+            _anthropic_request({"role": "user", "content": "x" * 2048}),
+            529,
+            {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+            None,
+            id="refused-over-the-request-cap",
+        ),
+    ],
+)
+async def test_an_agent_call_the_agent_got_no_answer_for_leaves_the_conversation_to_the_next(
+    first_request: dict[str, pydantic.JsonValue],
+    gateway_status: int,
+    gateway_body: pydantic.JsonValue,
+    recorded_status: int | None,
+) -> None:
+    """Only a 2xx object body goes back to the agent as an answer (``relay._Call.forward``):
+    the agent got an error for the first call, so it is a failed call, not one the
+    conversation could leave out. The forwarder retries a 529 on every attempt, and
+    refuses a request over the per-phase request cap (1024 bytes here) without sending
+    it."""
+    failing = True
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        if failing:
+            return httpx.Response(
+                gateway_status, json=gateway_body, headers={"retry-after": "0"}
+            )
+        return httpx.Response(200, json=_anthropic_answer("Done."))
+
+    relay_instance = _relay()
+    headers = {"x-api-key": relay_instance.agent_key}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )["generate_anthropic"]
+        failed = await generate(copy.deepcopy(first_request), headers)
+        failing = False
+        answered = await generate(_anthropic_request(_TASK), headers)
+    await relay_instance.end_agent_phase()
+    outcome = await relay_instance.close()
+
+    assert "__inspect_provider_error__" in failed
+    assert answered == _anthropic_answer("Done.")
+    assert [call.status for call in outcome.calls] == [recorded_status, 200]
+    assert outcome.refusal_reason is None
+    assert outcome.conversation is not None
+    assert [message.text for message in outcome.conversation] == [
+        "Solve the task.",
+        "Done.",
+    ]
+    assert outcome.counts == {
+        "agent_calls": 2,
+        "verifier_calls": 0,
+        "failed_calls": 1,
+        "refused_calls": 0,
+        "unconverted_calls": 0,
+    }
+
+
+async def test_an_answered_call_whose_response_does_not_convert_is_unconverted_in_either_phase() -> (
+    None
+):
+    """Inspect reads a Messages response with pydantic, which refuses one with no ``id``
+    or ``model``. The agent and the verifier get that body; the agent's call refuses the
+    verifier's conversation."""
+    unreadable: dict[str, pydantic.JsonValue] = {"role": "assistant", "content": []}
+    answers = iter([_anthropic_answer("Started."), unreadable, unreadable])
+    relay_instance = _relay()
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )["generate_anthropic"]
+        agent_replies = [
+            await generate(
+                _anthropic_request(_TASK), {"x-api-key": relay_instance.agent_key}
+            )
+            for _ in range(2)
+        ]
+        await relay_instance.end_agent_phase()
+        verifier_reply = await generate(
+            _anthropic_request(_TASK), {"x-api-key": relay_instance.verifier_key}
+        )
+    outcome = await relay_instance.close()
+
+    assert agent_replies == [_anthropic_answer("Started."), unreadable]
+    assert verifier_reply == unreadable
+    assert _unconverted_facts(outcome.refusal_reason) == (
+        1,
+        1,
+        "generate_anthropic",
+        "ValidationError",
+    )
+    assert outcome.counts == {
+        "agent_calls": 2,
+        "verifier_calls": 1,
+        "failed_calls": 0,
+        "refused_calls": 0,
+        "unconverted_calls": 2,
+    }
+
+
+async def test_a_responses_call_ending_with_a_configuration_update_item_is_answered_and_recorded() -> (
+    None
+):
+    """The forwarder records a call before it returns the gateway's answer
+    (``relay._Call.forward``), so a record that failed would raise out of the handler."""
+    update: pydantic.JsonValue = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "low"},
+    }
+    request_input: list[pydantic.JsonValue] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Solve the task."}],
+        },
+        update,
+    ]
+    answer: dict[str, pydantic.JsonValue] = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1791234567,
+        "status": "completed",
+        "model": "gpt-test",
+        "output": [
+            {
+                "type": "message",
+                "id": "item_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Done.", "annotations": []}
+                ],
+            }
+        ],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "total_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+    sent: list[dict[str, pydantic.JsonValue]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        completed = {"type": "response.completed", "response": answer}
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(completed)}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    relay_instance = _relay(settings=_settings(declared_models=["openai/gpt-test"]))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )["generate_responses"]
+        result = await generate(
+            {
+                "model": "gpt-test",
+                "input": copy.deepcopy(request_input),
+                "stream": True,
+            },
+            {"x-api-key": relay_instance.agent_key},
+        )
+    outcome = await relay_instance.close()
+
+    assert result == answer
+    [forwarded] = sent
+    assert forwarded["input"] == request_input
+    assert outcome.record_error is None
+    assert outcome.answered_agent_calls == 1
+    assert outcome.counts == {
+        "agent_calls": 1,
+        "verifier_calls": 0,
+        "failed_calls": 0,
+        "refused_calls": 0,
+        "unconverted_calls": 0,
+    }
+    [event] = outcome.events
+    assert isinstance(event, inspect_ai.event.ModelEvent)
+    assert event.error is None
+    assert [(message.role, message.text) for message in event.input] == [
+        ("user", "Solve the task.")
+    ]
+    assert event.call is not None and event.call.request == forwarded
 
 
 async def test_response_crossing_recorded_cap_keeps_a_terminal_receipt(

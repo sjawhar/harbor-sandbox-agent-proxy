@@ -34,6 +34,7 @@ def _outcome(
             "verifier_calls": 0,
             "failed_calls": 0,
             "refused_calls": 0,
+            "unconverted_calls": 0,
         },
         dropped_betas=frozenset({"experimental"}) if mode == "relay" else frozenset(),
         refusal_reason=(

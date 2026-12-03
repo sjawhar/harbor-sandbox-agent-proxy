@@ -19,6 +19,9 @@ import inspect_ai.tool
 import pydantic
 import pytest
 
+# Inspect exports this class from no public module.
+from inspect_ai._util.error import PrerequisiteError
+
 from harbor_sandbox_agent_proxy import model_events, relay
 from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
@@ -214,6 +217,7 @@ async def test_a_400_call_is_an_errored_event_with_its_relay_facts() -> None:
     }
     # The request still converts, so the failed call shows what was asked.
     assert [message.text for message in event.input] == ["hi"]
+    assert model_events.conversion_error_type(event) is None
 
 
 async def test_a_call_that_never_reached_the_gateway_is_an_errored_event() -> None:
@@ -254,6 +258,24 @@ async def test_an_answered_call_whose_request_cannot_be_converted_is_an_errored_
     assert event.error is not None and "the request cannot be converted" in event.error
     assert event.output.choices == []
     assert event.call is not None and event.call.error is True
+    assert model_events.conversion_error_type(event) == "ModelCallConversionError"
+
+
+async def test_an_answered_call_whose_response_cannot_be_converted_is_an_errored_event() -> (
+    None
+):
+    """Inspect reads a Messages response with pydantic, which refuses one with no ``id``
+    or ``model``: the agent got that body, and the event names the error's type."""
+    unreadable: _Json = {"role": "assistant", "content": []}
+
+    event = await _event(_call(response=unreadable))
+
+    assert event.error is not None
+    assert "the response cannot be converted: ValidationError" in event.error
+    assert model_events.conversion_error_type(event) == "ValidationError"
+    assert [message.text for message in event.input] == ["hi"]
+    assert event.output.choices == []
+    assert event.call is not None and event.call.response == unreadable
 
 
 async def test_a_2xx_call_that_is_not_an_object_is_an_errored_event() -> None:
@@ -515,6 +537,192 @@ async def test_every_relay_method_converts_with_inspects_own_converter(
     assert event.output.completion == "No statement was forwarded."
     assert event.config.max_tokens == 512
     assert event.error is None
+
+
+async def test_a_responses_call_whose_input_holds_a_configuration_update_item_converts_its_messages() -> (
+    None
+):
+    request: _Json = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": _QUESTION}],
+            },
+            {"type": "configuration_update", "reasoning": {"effort": "low"}},
+        ],
+    }
+    call = _call(
+        method="generate_responses",
+        provider="openai",
+        model="gpt-5",
+        request=request,
+        response=_RESPONSES_RESPONSE,
+        headers={},
+    )
+
+    event = await _event(call)
+
+    assert event.error is None
+    assert [(message.role, message.text) for message in event.input] == [
+        ("user", _QUESTION)
+    ]
+    assert event.output.completion == "No statement was forwarded."
+    assert event.call is not None and event.call.error is None
+    assert event.call.request == request
+    assert event.call.response == _RESPONSES_RESPONSE
+
+
+@pytest.mark.parametrize(
+    ("method", "provider", "model", "request_body", "response_body", "unconverted"),
+    [
+        pytest.param(
+            "generate_responses",
+            "openai",
+            "gpt-5",
+            {
+                "model": "gpt-5",
+                "input": [
+                    {"role": "user", "content": _QUESTION},
+                    {"type": "item_reference", "id": "rs_68e2b0c0"},
+                ],
+            },
+            _RESPONSES_RESPONSE,
+            "item_reference",
+            id="responses-input-item",
+        ),
+        pytest.param(
+            "generate_anthropic",
+            "anthropic",
+            "claude-sonnet-4-5",
+            {
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "messages": [
+                    {"role": "user", "content": _QUESTION},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_01",
+                                "name": "find_tools",
+                                "input": {"query": "statements"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_01",
+                                "content": [
+                                    {
+                                        "type": "tool_reference",
+                                        "tool_name": "forward_statement",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            },
+            _ANTHROPIC_RESPONSE,
+            "tool_reference",
+            id="anthropic-tool-result-block",
+        ),
+    ],
+)
+async def test_an_answered_call_whose_request_holds_an_item_inspect_does_not_convert_is_an_errored_event(
+    method: str,
+    provider: str,
+    model: str,
+    request_body: _Json,
+    response_body: _Json,
+    unconverted: str,
+) -> None:
+    """Inspect's request converters raise ``RuntimeError`` for an item they do not
+    convert. The gateway answered the call, so it is an errored event that keeps both
+    bodies, not a record that fails."""
+    event = await _event(
+        _call(
+            method=method,
+            provider=provider,
+            model=model,
+            request=request_body,
+            response=response_body,
+            headers={},
+        )
+    )
+
+    assert event.error is not None
+    assert "the request cannot be converted" in event.error
+    assert unconverted in event.error
+    assert event.input == []
+    assert event.output.choices == []
+    assert event.call is not None and event.call.error is True
+    assert event.call.request == request_body
+    assert event.call.response == response_body
+    assert model_events.conversion_error_type(event) == "RuntimeError"
+
+
+async def test_an_errored_event_keeps_only_the_start_of_a_long_conversion_error() -> (
+    None
+):
+    """Inspect's message for a content part it does not convert holds the whole part, and
+    an errored event holds its error twice (``error`` and ``output.error``)."""
+    request: _Json = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "A" * 1_000_000, "format": "wav"},
+                    }
+                ],
+            }
+        ],
+    }
+
+    event = await _event(
+        _call(
+            method="generate_responses",
+            provider="openai",
+            model="gpt-5",
+            request=request,
+            response=_RESPONSES_RESPONSE,
+            headers={},
+        )
+    )
+
+    assert event.error is not None
+    assert "the request cannot be converted" in event.error
+    assert "input_audio" in event.error
+    assert len(event.error) < 1_000
+    assert event.output.error == event.error
+    assert event.call is not None and event.call.request == request
+
+
+async def test_a_missing_provider_sdk_propagates_out_of_the_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspect raises ``PrerequisiteError`` when a converter's provider SDK is missing or
+    too old: a broken runner, not a body the converter cannot read."""
+
+    async def missing_sdk(_messages: object) -> object:
+        raise PrerequisiteError(
+            "messages_from_anthropic() requires the anthropic package"
+        )
+
+    monkeypatch.setattr(inspect_ai.model, "messages_from_anthropic", missing_sdk)
+
+    with pytest.raises(PrerequisiteError):
+        await model_events.model_event_from_call(_call())
 
 
 def test_tool_event_keeps_an_image_returned_by_the_tool() -> None:
