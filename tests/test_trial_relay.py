@@ -1115,8 +1115,7 @@ def _gemini_call(usage_metadata: pydantic.JsonValue) -> RelayCall:
     )
 
 
-# MACH's review cases (gs://theorem-build-io/in/bet/usage-review/20261104/
-# test_gemini_usage_presence.py): Inspect's Google converter turns an absent
+# Gemini usage presence cases: Inspect's Google converter turns an absent
 # promptTokenCount or candidatesTokenCount into 0; usage.jsonl must write null instead.
 @pytest.mark.parametrize(
     ("metadata", "expected"),
@@ -1165,8 +1164,8 @@ def _error_call(response: object, *, status: int = 529) -> RelayCall:
     return _call().model_copy(update={"status": status, "response": response})
 
 
-# The Sol review of proof-evals #64 (finding 1): a 529 whose body reports usage must keep
-# its counts in usage mode, as full mode's reader keeps them from outcome.json.
+# A 529 whose body reports usage must keep its counts in usage mode, as full mode's
+# reader keeps them from outcome.json.
 async def test_usage_mode_keeps_the_counts_an_error_response_reports(
     tmp_path: Path,
 ) -> None:
@@ -1365,10 +1364,9 @@ def _dialect_call(dialect: str, usage: object, *, status: int) -> RelayCall:
     )
 
 
-# MACH's unified writer review (gs://theorem-build-io/in/bet/usage-review/20261104/
-# writer-error/REVIEW.md, W1 and W2): every count source the converter uses, iterations
-# and optional contributors included, is validated before conversion; an invalid one
-# leaves the row's counts unread (all null), on both the answered and the error path.
+# Every count source the converter uses, iterations and optional contributors included,
+# is validated before conversion; an invalid one leaves the row's counts unread (all
+# null), on both the answered and the error path.
 _UNREAD = (None, None, None, None)
 _SOURCE_CASES = [
     # W1: iterations are the effective source when present (Inspect sums them).
@@ -1419,8 +1417,8 @@ _SOURCE_CASES = [
         (4, 50, None, None),
         "iterations_fallback_uses_top_level",
     ),
-    # MACH's checked-writer review C2: fallback provenance is decided first, so a
-    # declined attempt without an output count still yields the top-level pair.
+    # Fallback provenance is decided first, so a declined attempt without an output
+    # count still yields the top-level pair.
     (
         "messages",
         {
