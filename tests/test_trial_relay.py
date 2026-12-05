@@ -17,6 +17,7 @@ from collections.abc import (
     Mapping,
 )
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -1084,9 +1085,9 @@ async def test_usage_mode_uses_the_hosts_call_id_and_a_closed_dialect(
     assert first["dialect"] in trial_relay.USAGE_DIALECTS
 
 
-def _gemini_call(usage_metadata: object) -> RelayCall:
+def _gemini_call(usage_metadata: pydantic.JsonValue) -> RelayCall:
     now = datetime.datetime.now(datetime.UTC)
-    response: dict[str, object] = {
+    response: dict[str, pydantic.JsonValue] = {
         "candidates": [
             {
                 "content": {"role": "model", "parts": [{"text": "ok"}]},
@@ -1114,8 +1115,7 @@ def _gemini_call(usage_metadata: object) -> RelayCall:
     )
 
 
-# MACH's review cases (gs://theorem-build-io/in/bet/usage-review/20261104/
-# test_gemini_usage_presence.py): Inspect's Google converter turns an absent
+# Gemini usage presence cases: Inspect's Google converter turns an absent
 # promptTokenCount or candidatesTokenCount into 0; usage.jsonl must write null instead.
 @pytest.mark.parametrize(
     ("metadata", "expected"),
@@ -1148,7 +1148,9 @@ def _gemini_call(usage_metadata: object) -> RelayCall:
     ],
 )
 async def test_usage_mode_writes_null_for_a_gemini_count_the_provider_did_not_report(
-    tmp_path: Path, metadata: object, expected: tuple[int | None, int | None]
+    tmp_path: Path,
+    metadata: pydantic.JsonValue,
+    expected: tuple[int | None, int | None],
 ) -> None:
     relay_instance = _usage_relay(tmp_path, declared_models=["google/gemini-test"])
     await relay_instance.record(_gemini_call(metadata))
@@ -1162,8 +1164,8 @@ def _error_call(response: object, *, status: int = 529) -> RelayCall:
     return _call().model_copy(update={"status": status, "response": response})
 
 
-# The Sol review of proof-evals #64 (finding 1): a 529 whose body reports usage must keep
-# its counts in usage mode, as full mode's reader keeps them from outcome.json.
+# A 529 whose body reports usage must keep its counts in usage mode, as full mode's
+# reader keeps them from outcome.json.
 async def test_usage_mode_keeps_the_counts_an_error_response_reports(
     tmp_path: Path,
 ) -> None:
@@ -1362,10 +1364,9 @@ def _dialect_call(dialect: str, usage: object, *, status: int) -> RelayCall:
     )
 
 
-# MACH's unified writer review (gs://theorem-build-io/in/bet/usage-review/20261104/
-# writer-error/REVIEW.md, W1 and W2): every count source the converter uses, iterations
-# and optional contributors included, is validated before conversion; an invalid one
-# leaves the row's counts unread (all null), on both the answered and the error path.
+# Every count source the converter uses, iterations and optional contributors included,
+# is validated before conversion; an invalid one leaves the row's counts unread (all
+# null), on both the answered and the error path.
 _UNREAD = (None, None, None, None)
 _SOURCE_CASES = [
     # W1: iterations are the effective source when present (Inspect sums them).
@@ -1416,8 +1417,8 @@ _SOURCE_CASES = [
         (4, 50, None, None),
         "iterations_fallback_uses_top_level",
     ),
-    # MACH's checked-writer review C2: fallback provenance is decided first, so a
-    # declined attempt without an output count still yields the top-level pair.
+    # Fallback provenance is decided first, so a declined attempt without an output
+    # count still yields the top-level pair.
     (
         "messages",
         {
@@ -1687,7 +1688,7 @@ async def _forward(relay_instance: TrialRelay, times: int) -> int:
     return len(sent)
 
 
-def _usage_lines(tmp_path: Path) -> list[dict[str, object]]:
+def _usage_lines(tmp_path: Path) -> list[dict[str, Any]]:
     path = tmp_path / "sandbox-agent-proxy" / "usage.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()]
 
