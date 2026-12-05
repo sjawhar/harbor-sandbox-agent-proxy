@@ -17,6 +17,7 @@ from collections.abc import (
     Mapping,
 )
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -1084,9 +1085,9 @@ async def test_usage_mode_uses_the_hosts_call_id_and_a_closed_dialect(
     assert first["dialect"] in trial_relay.USAGE_DIALECTS
 
 
-def _gemini_call(usage_metadata: object) -> RelayCall:
+def _gemini_call(usage_metadata: pydantic.JsonValue) -> RelayCall:
     now = datetime.datetime.now(datetime.UTC)
-    response: dict[str, object] = {
+    response: dict[str, pydantic.JsonValue] = {
         "candidates": [
             {
                 "content": {"role": "model", "parts": [{"text": "ok"}]},
@@ -1148,7 +1149,9 @@ def _gemini_call(usage_metadata: object) -> RelayCall:
     ],
 )
 async def test_usage_mode_writes_null_for_a_gemini_count_the_provider_did_not_report(
-    tmp_path: Path, metadata: object, expected: tuple[int | None, int | None]
+    tmp_path: Path,
+    metadata: pydantic.JsonValue,
+    expected: tuple[int | None, int | None],
 ) -> None:
     relay_instance = _usage_relay(tmp_path, declared_models=["google/gemini-test"])
     await relay_instance.record(_gemini_call(metadata))
@@ -1687,7 +1690,7 @@ async def _forward(relay_instance: TrialRelay, times: int) -> int:
     return len(sent)
 
 
-def _usage_lines(tmp_path: Path) -> list[dict[str, object]]:
+def _usage_lines(tmp_path: Path) -> list[dict[str, Any]]:
     path = tmp_path / "sandbox-agent-proxy" / "usage.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()]
 
