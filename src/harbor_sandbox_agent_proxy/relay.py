@@ -99,13 +99,18 @@ relay makes of a transport failure records that failure's class
 (``RelayCall.transport_failure``), each call whose host route names the declared model
 it matched records it (``RelayCall.caller_model``; ``default_route`` names none), and
 each answer records the upstream's id for it (``RelayCall.response_id``): a Messages
-stream's ``message_start`` id, kept when the stream ends in an error event or fails to
-assemble, else a 2xx answer's own ``id``. A transport error after ``message_start``
-loses the id.
+stream's ``message_start`` id, kept when the stream ends in an error event, fails to
+assemble or meets a transport error after it opened, else a 2xx answer's own ``id``.
+Under it too, such a failed Messages stream's record keeps, beside its error, what the
+stream last reported before it failed: its prompt's input and cache counts and the stop
+it named, never an output count, which no failed stream makes final (``RelayCall``).
 Each forwarded call records the response headers of its final answer that
-``RelayPolicy.recorded_response_headers`` names (``RelayCall.response_headers``); when
-those name ``retry-after``, the message of an error answer that carried one ends with
-``(retry-after: "<value>")``, the value as a JSON string.
+``RelayPolicy.recorded_response_headers`` names (``RelayCall.response_headers``), a
+transport failure's too when the error came after its response opened, streamed or
+not; when those name ``retry-after``, the message of an error answer that carried one
+ends with ``(retry-after: "<value>")``, the value as a JSON string. A transport
+failure's error message has no such suffix, and its retry wait ignores any
+``retry-after`` on the cut response.
 """
 
 from __future__ import annotations
@@ -122,8 +127,8 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol
 import anyio
 import httpx
 import pydantic
-from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY
 
+from ._inspect_compat import PROVIDER_ERROR_KEY
 from .routing import ModelCall, RequestDialect, RouteCall, RouteRefused, endpoint_url
 
 if TYPE_CHECKING:
@@ -343,8 +348,9 @@ class RelayPolicy:
             that each forwarded call records from its final answer. Naming
             ``retry-after`` also ends an error answer's message with its retry-after.
         usage_detail: Whether each call records ``caller_model``,
-            ``transport_failure`` and ``response_id``; ``False`` records every call as
-            before they existed.
+            ``transport_failure`` and ``response_id``, and a failed Messages stream's
+            record keeps what the stream reported beside its error; ``False`` records
+            every call as before they existed.
     """
 
     caller_key: str
@@ -432,18 +438,31 @@ class RelayCall(pydantic.BaseModel):
     ``model`` is the name the host's route selected to send upstream (``Route.model``);
     ``caller_model`` is the declared model the route matched (``Route.caller_model``).
     ``response_headers`` are the final answer's headers the policy names
-    (``RelayPolicy.recorded_response_headers``), keyed by lowercase name.
+    (``RelayPolicy.recorded_response_headers``), keyed by lowercase name; a call that a
+    transport error cuts after its response opened keeps that response's.
     ``transport_failure`` is the class of the transport failure a mapped ``502``/``504``
     stands for. ``response_id`` is the upstream's id for its answer: the id a Messages
     stream's ``message_start`` named, kept when the stream then ends in an error event
-    (a gateway's cut, whose body names no id) or fails to assemble, else a 2xx answer's
-    ``id``; a transport error after ``message_start`` loses it. ``caller_model``,
-    ``transport_failure`` and ``response_id`` are recorded only under
-    ``RelayPolicy.usage_detail``, and ``caller_model`` only when the host's route sets
-    it. A record leaves each of these four out while it holds its default
-    (``exclude_if``), so a call that carries none of them serializes to the same bytes,
-    at the same cost, as before they existed (the recorded-byte cap and a usage line's
-    ``recorded_bytes`` count those bytes).
+    (a gateway's cut, whose body names no id), fails to assemble or meets a transport
+    error, else a 2xx answer's ``id``. ``caller_model``, ``transport_failure`` and
+    ``response_id`` are recorded only under ``RelayPolicy.usage_detail``, and
+    ``caller_model`` only when the host's route sets it. A record leaves each of these
+    four out while it holds its default (``exclude_if``), so a call that carries none of
+    them serializes to the same bytes, at the same cost, as before they existed (the
+    recorded-byte cap and a usage line's ``recorded_bytes`` count those bytes).
+
+    Under ``usage_detail`` too, a Messages stream that ends in an error event, fails to
+    assemble or meets a transport error keeps in ``response``, beside its error body's
+    keys, what it reported before it failed: ``usage`` with the last value it gave for
+    each of ``input_tokens``, ``cache_creation_input_tokens`` and
+    ``cache_read_input_tokens``, and the last ``stop_reason`` and ``stop_details`` it
+    named. A later event that leaves a field out keeps its value, and so does one whose
+    ``message``, ``usage`` or ``delta`` is absent or null. One that sends a field as
+    null makes it unknown, and one whose ``message``, ``usage`` or ``delta`` is neither
+    null nor an object makes unknown each field it would hold; an unknown field is not
+    there. Its ``output_tokens`` never is: before ``message_stop`` that count is no
+    total, so a reader that finds none keeps the output unknown. The caller's error
+    carries the error body alone.
     """
 
     model_config: ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(
@@ -721,6 +740,7 @@ class _Call:
                 ),
                 transport_failure=answer.transport_failure,
                 response_id=answer.response_id or _answered_id(status, resp_body),
+                reported=answer.reported,
             )
             recorded = True
             if 200 <= status < 300:
@@ -779,8 +799,13 @@ class _Call:
         response_headers: dict[str, str] | None = None,
         transport_failure: TransportFailure | None = None,
         response_id: str | None = None,
+        reported: Mapping[str, pydantic.JsonValue] | None = None,
     ) -> None:
         detail = self._policy.usage_detail
+        if detail and reported and isinstance(response, dict):
+            # A failed stream's record keeps, beside its error, what the stream had
+            # reported (``_failed_stream_report``); the caller's error stays as it was.
+            response = {**response, **reported}
         call = RelayCall(
             phase=self._phase,
             ts_request=self._ts_request,
@@ -852,9 +877,11 @@ class _Call:
 @dataclasses.dataclass(frozen=True)
 class _Answer:
     """The final answer to one forwarded call: the upstream's, or the relay's own 502/504
-    for a transport failure, with that failure's class. ``response_id`` is the id a
-    Messages stream's ``message_start`` named, kept when the stream ends in an error
-    event or fails to assemble."""
+    for a transport failure, with that failure's class and, when the error came after
+    the response opened, that response's ``headers``. ``response_id`` is the id a
+    Messages stream's ``message_start`` named, and ``reported`` what the stream reported
+    about its message before it failed (``_failed_stream_report``): each is kept when
+    the stream ends in an error event, fails to assemble, or meets a transport error."""
 
     status: int
     body: pydantic.JsonValue
@@ -862,6 +889,7 @@ class _Answer:
     retry_after: str | None = None
     transport_failure: TransportFailure | None = None
     response_id: str | None = None
+    reported: dict[str, pydantic.JsonValue] = dataclasses.field(default_factory=dict)
 
 
 async def _send_with_retries(
@@ -888,7 +916,10 @@ async def _send_with_retries(
     returned whatever it is. A transport failure on the last attempt maps a timeout to
     HTTP 504 and any other transport error to HTTP 502 (never ``None``), so a reader can
     tell a gateway failure from a request the forwarder never addressed, and names the
-    failure's class (``TransportFailure``).
+    failure's class (``TransportFailure``). A transport error after the response opened
+    comes back from ``_send_stream`` or ``_send_unstreamed`` as that same 502 or 504,
+    carrying no ``retry-after``, so it is retried and waited for as one before the
+    response opened.
     """
     streaming = endpoint.provider is _Provider.GOOGLE or body.get("stream") is True
     last_transport: _Answer | None = None
@@ -896,16 +927,10 @@ async def _send_with_retries(
         try:
             if streaming:
                 answer = await _send_stream(
-                    client, url, body, headers, endpoint.assemble_stream
+                    method, client, url, body, headers, endpoint.assemble_stream
                 )
             else:
-                response = await client.post(url, json=body, headers=headers)
-                answer = _Answer(
-                    response.status_code,
-                    _response_body(response),
-                    response.headers,
-                    response.headers.get("retry-after"),
-                )
+                answer = await _send_unstreamed(method, client, url, body, headers)
         except httpx.HTTPError as exc:
             last_transport = _transport_answer(method, exc)
         else:
@@ -938,7 +963,44 @@ def _transport_answer(method: str, error: httpx.HTTPError) -> _Answer:
     return _Answer(status, {"error": {"message": message}}, transport_failure=failure)
 
 
+async def _send_unstreamed(
+    method: str,
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, pydantic.JsonValue],
+    headers: dict[str, str],
+) -> _Answer:
+    """POST ``body`` and read the whole answer (``_read_answer``).
+
+    The body is kept as it was read, whatever its ``content-type``: a call that asked
+    for no stream is never assembled as one. A transport error before the response
+    opens raises out of this function.
+    """
+    async with client.stream("POST", url, json=body, headers=headers) as response:
+        return await _read_answer(method, response)
+
+
+async def _read_answer(method: str, response: httpx.Response) -> _Answer:
+    """Read an opened ``response`` whole; return its status, its body, its headers and
+    its ``retry-after``. A transport error while its body is read becomes the relay's
+    502 or 504 (``_transport_answer``) with the response's headers, no ``retry-after``
+    and nothing of the body."""
+    try:
+        await response.aread()
+    except httpx.HTTPError as exc:
+        return dataclasses.replace(
+            _transport_answer(method, exc), headers=response.headers
+        )
+    return _Answer(
+        response.status_code,
+        _response_body(response),
+        response.headers,
+        response.headers.get("retry-after"),
+    )
+
+
 async def _send_stream(
+    method: str,
     client: httpx.AsyncClient,
     url: str,
     body: dict[str, pydantic.JsonValue],
@@ -946,36 +1008,30 @@ async def _send_stream(
     assemble: _StreamAssembler,
 ) -> _Answer:
     """POST ``body`` as a stream; return one attempt's answer: its status, its assembled
-    or error body, its response headers, its ``retry-after`` and the id its
-    ``message_start`` named.
+    or error body, its response headers, its ``retry-after``, the id its
+    ``message_start`` named and, when it fails, what it had reported.
 
-    A non-2xx initial response is read and returned exactly as the unstreamed path would.
-    A 2xx response whose ``content-type`` is not ``text/event-stream`` is also read and
-    returned exactly as the unstreamed path would: an OpenAI-compatible provider that
-    ignores ``stream`` and answers with a complete JSON body must not be discarded and
-    retried as an empty, unassemblable stream. A genuine 2xx SSE response is
-    read to its completion and handed to ``assemble``; an assembly failure
-    (``_StreamAssemblyError``) becomes the failed call its status implies, carrying no
-    ``retry-after`` (the initial 2xx headers never had one). The events are kept as they
-    arrive, so a stream that ends in an error event or fails to assemble after its
-    ``message_start`` still names the upstream's id for the answer; a transport error
-    while reading the stream raises out of this function, so its id is lost.
+    A non-2xx initial response is read and returned exactly as the unstreamed path
+    would (``_read_answer``), and so is a 2xx response whose ``content-type`` is not
+    ``text/event-stream``: an OpenAI-compatible provider that ignores ``stream`` and
+    answers with a complete JSON body must not be discarded and retried as an empty,
+    unassemblable stream. A genuine 2xx SSE response is read to its completion and
+    handed to ``assemble``; an assembly failure (``_StreamAssemblyError``) becomes the
+    failed call its status implies, carrying no ``retry-after`` (the initial 2xx
+    headers never had one). A transport error before the response opens raises out of
+    this function; one after it opened becomes the relay's 502 or 504
+    (``_transport_answer``) with the response's headers and no ``retry-after``. The
+    events are kept as they arrive, so a stream that ends in an error event, fails to
+    assemble or meets a transport error after its ``message_start`` still names the
+    upstream's id for the answer and what it reported (``_failed_stream_report``).
     """
     async with client.stream("POST", url, json=body, headers=headers) as response:
-        if not (200 <= response.status_code < 300):
-            await response.aread()
-            return _Answer(
-                response.status_code,
-                _response_body(response),
-                response.headers,
-                response.headers.get("retry-after"),
-            )
         content_type = response.headers.get("content-type", "")
-        if not content_type.startswith("text/event-stream"):
-            await response.aread()
-            return _Answer(
-                response.status_code, _response_body(response), response.headers
-            )
+        if not (
+            200 <= response.status_code < 300
+            and content_type.startswith("text/event-stream")
+        ):
+            return await _read_answer(method, response)
         events: list[dict[str, pydantic.JsonValue]] = []
         try:
             async for event in _iter_sse_events(response):
@@ -987,6 +1043,14 @@ async def _send_stream(
                 exc.body,
                 response.headers,
                 response_id=_message_start_id(events),
+                reported=_failed_stream_report(events),
+            )
+        except httpx.HTTPError as exc:
+            return dataclasses.replace(
+                _transport_answer(method, exc),
+                headers=response.headers,
+                response_id=_message_start_id(events),
+                reported=_failed_stream_report(events),
             )
         return _Answer(
             response.status_code,
@@ -1005,6 +1069,76 @@ def _message_start_id(events: list[dict[str, pydantic.JsonValue]]) -> str | None
                 return None
             return _str_or_none(message.get("id"))
     return None
+
+
+# The counts a failed Messages stream keeps of the usage its events reported: the
+# prompt's. Its ``output_tokens`` is left out: before ``message_stop`` it is only the
+# count so far (``message_start`` gives a first one, each ``message_delta`` a later one),
+# never the message's total.
+_FAILED_STREAM_COUNTS: Final = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+_FAILED_STREAM_STOP: Final = ("stop_reason", "stop_details")
+
+
+def _failed_stream_report(
+    events: list[dict[str, pydantic.JsonValue]],
+) -> dict[str, pydantic.JsonValue]:
+    """What a Messages stream reported about its message before it failed.
+
+    ``usage`` holds the last value ``message_start``'s message or a later
+    ``message_delta`` gave for each of ``_FAILED_STREAM_COUNTS``; ``stop_reason`` and
+    ``stop_details`` are the last ones they named (``_merge_reported``). A count is kept
+    as the stream sent it, so a reader that finds it is no count keeps it unknown. A
+    field no event gave, or the last event that sent it cleared, is left out, never
+    filled with a default, so a reader keeps it unknown. It is read from the events as
+    they arrived, whether or not they assemble; empty when they report none of these, as
+    every other provider's stream does.
+    """
+    usage: dict[str, pydantic.JsonValue] = {}
+    stop: dict[str, pydantic.JsonValue] = {}
+    for event in events:
+        kind = event.get("type")
+        if kind == "message_start":
+            message = event.get("message")
+            _merge_reported(stop, message, _FAILED_STREAM_STOP)
+            counts = message.get("usage") if isinstance(message, dict) else message
+            _merge_reported(usage, counts, _FAILED_STREAM_COUNTS)
+        elif kind == "message_delta":
+            _merge_reported(stop, event.get("delta"), _FAILED_STREAM_STOP)
+            _merge_reported(usage, event.get("usage"), _FAILED_STREAM_COUNTS)
+    return {"usage": usage, **stop} if usage else stop
+
+
+def _merge_reported(
+    kept: dict[str, pydantic.JsonValue],
+    source: pydantic.JsonValue,
+    keys: tuple[str, ...],
+) -> None:
+    """Merge into ``kept`` what one event's ``source`` object says of ``keys``.
+
+    A field the object holds replaces the kept value, and one it holds as null clears
+    it; a field it leaves out keeps the earlier value. An absent or null ``source`` says
+    nothing. A ``source`` that is there but is no object can be read for none of
+    ``keys``, so it clears them all rather than leave an earlier value standing as if it
+    were still the stream's word.
+    """
+    if source is None:
+        return
+    if not isinstance(source, dict):
+        for key in keys:
+            kept.pop(key, None)
+        return
+    for key in keys:
+        if key not in source:
+            continue
+        value = source[key]
+        if value is None:
+            kept.pop(key, None)
+        else:
+            kept[key] = value
 
 
 def _answered_id(status: int, body: pydantic.JsonValue) -> str | None:

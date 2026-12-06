@@ -62,16 +62,24 @@ default host, or name a subclass that overrides the host seam:
 The relay retries a transient upstream failure until a call has made `max_attempts`
 attempts (4 by default, at most 100; 1 gives the agent every answer, a retryable one
 too). Each forwarded call records the response headers that `recorded_response_headers`
-names (none by default). Naming `retry-after` also ends the message of an error answer
-that carried one with `(retry-after: "<value>")`, the header's value as a JSON string,
-so the agent's own client can wait as the upstream asked. `usage_detail` (false by
-default) makes each call record a transport failure's class, the upstream's id for its
-answer, and the declared model its route matched when the host's route names it
-(`Route.caller_model`; the default route names none). It also makes each model call's
-usage line carry seven more keys: `caller_model`, `upstream_model`, `response_headers`,
-`stop_reason`, `stop_category`, `transport_failure` and `response_id`; a refused tool
-call's line keeps its own keys. With none of these set, every record and usage line is
-as before.
+names (none by default), also when a transport error cuts the response after it opened,
+streamed or not. Naming `retry-after` also ends the message of an error answer that
+carried one with `(retry-after: "<value>")`, the header's value as a JSON string, so
+the agent's own client can wait as the upstream asked; a transport failure's message
+never ends so.
+`usage_detail` (false by default) makes each call record a transport failure's class,
+the upstream's id for its answer, and the declared model its route matched when the
+host's route names it (`Route.caller_model`; the default route names none). It also
+makes each model call's usage line carry seven more keys: `caller_model`,
+`upstream_model`, `response_headers`, `stop_reason`, `stop_category`,
+`transport_failure` and `response_id`; a refused tool call's line keeps its own keys.
+Under it, a Messages stream that fails after it started (an error event, no
+`message_stop`, a malformed event or a transport error) keeps its `message_start` id,
+and its record keeps, beside the error, the last input and cache counts and the last
+stop the stream reported. An event that leaves one out does not erase it; one that
+sends it as null makes it unknown. Its usage line writes those counts and that stop,
+and `output_tokens` as null: no failed stream gives a final output count. With none of
+these set, every record and usage line is as before.
 
 `RelayEnvironment` defines four methods a host can override:
 
