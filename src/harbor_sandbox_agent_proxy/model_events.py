@@ -9,8 +9,10 @@ the relay's own facts about the call in ``ModelEvent.metadata["sandbox_agent_pro
 records none) and what confinement stripped. A call the gateway refused or never
 answered, or whose bodies the converters cannot read, is an errored event (empty
 ``choices``, ``error`` set, ``call.error`` true) rather than a gap, so a failed judge call
-is visible with its status and betas. Only a refused caller (a wrong key) yields no
-event.
+is visible with its status and betas. When the caller got the gateway's answer
+(``answered_body``) but its request or response does not convert, the same metadata also
+names the type of the converter's error (``conversion_error_type``). Only a refused caller
+(a wrong key) yields no event.
 
 ``tool_events_between`` gives the ``ToolEvent`` for each tool call one model call
 proposed that the next call's request answers, the event Inspect records a tool call with.
@@ -26,6 +28,8 @@ import inspect_ai.event
 import inspect_ai.model
 import inspect_ai.tool
 import pydantic
+
+from ._inspect_compat import BridgePolicyError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -43,15 +47,27 @@ _FORWARDED_FACT_HEADERS = ("anthropic-beta", "anthropic-version")
 
 RELAY_METADATA_KEY: Final = "sandbox_agent_proxy"
 
+# The relay metadata key that names the type of the error a body of an answered call
+# raised in conversion.
+_CONVERSION_ERROR_TYPE_KEY: Final = "conversion_error_type"
+
 
 class ModelCallConversionError(ValueError):
     """A relayed body is not the provider shape its method names."""
 
 
 # What a converter raises on a body it cannot read: pydantic's ValidationError is a
-# ValueError. A missing provider SDK (Inspect's PrerequisiteError) is not among them: that
-# is a broken runner, and it propagates.
+# ValueError.
 _CONVERSION_ERRORS = (ValueError, TypeError, KeyError)
+_REQUEST_CONVERSION_ERRORS = (*_CONVERSION_ERRORS, RuntimeError, BridgePolicyError)
+
+# How much of a conversion error's text an errored event keeps: its start names what did
+# not convert. Inspect's message for a content part or block it does not convert holds
+# all of it (inspect_ai/model/_openai_responses.py,
+# `content_from_response_input_content_param`;
+# inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`), and an
+# errored event holds its error twice (`ModelEvent.error` and `ModelOutput.error`).
+_CONVERSION_ERROR_CHARS = 500
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,19 +119,30 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
         return None
     latency = call.latency_ms / 1000.0
     failure = _call_error(call)
+    conversion_error: Exception | None = None
+    # Inspect's request converters raise RuntimeError for an item they do not convert
+    # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`;
+    # inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`).
+    # Inspect 0.3.295's Responses converter raises BridgePolicyError for an
+    # `item_reference` item (responses_impl.py, `_resolve_item_reference`): its public
+    # converter has no bridge output to resolve the reference against. PrerequisiteError
+    # (a missing or too-old SDK) subclasses Exception, not RuntimeError or
+    # BridgePolicyError (inspect_ai/_util/error.py), so it still propagates.
     try:
         request = await _convert_request(call)
-    except _CONVERSION_ERRORS as error:
+    except _REQUEST_CONVERSION_ERRORS as error:
         request = _NO_REQUEST
         if failure is None:
-            failure = f"{call.method}: the request cannot be converted: {type(error).__name__}: {error}"
+            failure = _conversion_failure(call, "request", error)
+            conversion_error = error
     output: inspect_ai.model.ModelOutput | None = None
-    answer = _answer(call)
+    answer = answered_body(call)
     if failure is None and answer is not None:
         try:
             output = await _convert_response(call, answer)
         except _CONVERSION_ERRORS as error:
-            failure = f"{call.method}: the response cannot be converted: {type(error).__name__}: {error}"
+            failure = _conversion_failure(call, "response", error)
+            conversion_error = error
     if output is None:
         output = inspect_ai.model.ModelOutput(
             model=call.model or "", choices=[], error=failure
@@ -125,6 +152,9 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
     )
     if failure is not None:
         model_call.error = True
+    facts = relay_facts(call)
+    if conversion_error is not None:
+        facts[_CONVERSION_ERROR_TYPE_KEY] = type(conversion_error).__name__
     return inspect_ai.event.ModelEvent(
         model=_event_model(call),
         input=request.messages,
@@ -134,11 +164,38 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
         output=output,
         error=failure,
         call=model_call,
-        metadata={RELAY_METADATA_KEY: relay_facts(call)},
+        metadata={RELAY_METADATA_KEY: facts},
         timestamp=call.ts_request,
         completed=call.ts_response,
         working_time=latency if failure is None else None,
     )
+
+
+def answered_body(call: RelayCall) -> dict[str, pydantic.JsonValue] | None:
+    """The gateway's answer the caller got: the call's 2xx object body, else None.
+
+    The forwarder's own rule (``relay._Call.forward``): it returns a 2xx object body to
+    the caller as the response, and answers a 2xx body that is not an object with a 502
+    provider error, any other status with a provider error, and a call it refused before
+    the gateway (no status) with a provider error too.
+    """
+    if (
+        call.status is not None
+        and 200 <= call.status < 300
+        and isinstance(call.response, dict)
+    ):
+        return call.response
+    return None
+
+
+def conversion_error_type(event: inspect_ai.event.ModelEvent) -> str | None:
+    """The type name of the error a body of ``event``'s answered call raised in
+    conversion, as ``model_event_from_call`` records it, else None."""
+    facts = (event.metadata or {}).get(RELAY_METADATA_KEY)
+    if not isinstance(facts, dict):
+        return None
+    found = facts.get(_CONVERSION_ERROR_TYPE_KEY)
+    return found if isinstance(found, str) else None
 
 
 def tool_events_between(
@@ -216,29 +273,23 @@ def _body_object(body: pydantic.JsonValue) -> dict[str, pydantic.JsonValue]:
     return body if isinstance(body, dict) else {"body": body}
 
 
-def _answer(call: RelayCall) -> dict[str, pydantic.JsonValue] | None:
-    """The gateway's answer: its 2xx object body, or None when the call failed.
-
-    The relay's own rule: only a 2xx object body goes back to the agent as a response;
-    anything else went back as a provider-shaped error.
-    """
-    if (
-        call.status is not None
-        and 200 <= call.status < 300
-        and isinstance(call.response, dict)
-    ):
-        return call.response
-    return None
-
-
 def _call_error(call: RelayCall) -> str | None:
     """Why the call failed, as the relay recorded it, or None when it was answered."""
-    if _answer(call) is not None:
+    if answered_body(call) is not None:
         return None
     body = json.dumps(call.response, separators=(",", ":"))
     if call.status is None:
         return f"{call.method}: the request never reached the gateway: {body}"
     return f"{call.method}: the gateway returned HTTP {call.status}: {body}"
+
+
+def _conversion_failure(
+    call: RelayCall, body: Literal["request", "response"], error: Exception
+) -> str:
+    text = str(error)[:_CONVERSION_ERROR_CHARS]
+    return (
+        f"{call.method}: the {body} cannot be converted: {type(error).__name__}: {text}"
+    )
 
 
 async def _convert_response(
@@ -350,7 +401,15 @@ async def _responses_request(
     if isinstance(raw_input, str):
         items: list[ResponseInputItemParam] = [{"role": "user", "content": raw_input}]
     elif _is_response_items(raw_input):
-        items = raw_input
+        # A `configuration_update` item is a client's settings, not a message: Codex
+        # records one that carries the session's reasoning effort (openai/codex
+        # rust-v0.173.0, codex-rs/core/src/session/reasoning_effort.rs,
+        # `record_reasoning_effort_override`). It is left out of the conversion, as
+        # Inspect's converter itself leaves out an `additional_tools` item
+        # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`).
+        items = [
+            item for item in raw_input if item.get("type") != "configuration_update"
+        ]
     else:
         raise ModelCallConversionError("Responses request holds no input")
     instructions = body.get("instructions")

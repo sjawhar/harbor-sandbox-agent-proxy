@@ -13,7 +13,7 @@ import inspect_ai.event
 if TYPE_CHECKING:
     from inspect_ai.model import ChatMessage
 
-    from .relay import RelayCall
+    from .relay import RecordedByteCapReceipt, RelayCall
 
 
 @dataclasses.dataclass(frozen=True)
@@ -31,6 +31,14 @@ class RelayOutcome:
     Relay mode owns the recorded sandbox proxy calls and selected conversation. A
     runner-loop agent has no sandbox proxy; its host-side trajectory is retained
     separately, before Harbor synchronizes the trial directory.
+
+    ``counts`` holds ``agent_calls`` and ``verifier_calls`` (the recorded calls of each
+    phase), ``refused_calls`` (a refused caller, which has no event),
+    ``unconverted_calls`` (a call whose caller got the gateway's answer, but whose request
+    or response does not convert) and ``failed_calls`` (every other call with an errored
+    event). ``answered_agent_calls`` counts the answered agent calls whose event converted,
+    so it leaves out each unconverted call; in full recording, these are the calls the
+    conversation selector saw.
     """
 
     mode: Literal["relay", "runner-loop"]
@@ -45,6 +53,7 @@ class RelayOutcome:
     runner_atif: Path | None
     runner_atif_sha256: str | None
     record_error: str | None
+    terminal_receipts: tuple[RecordedByteCapReceipt, ...] = ()
 
 
 class EventSink(Protocol):
@@ -73,6 +82,9 @@ class JsonOutcomeSink:
             "trial": self.trial.name,
             "mode": outcome.mode,
             "calls": [call.model_dump(mode="json") for call in outcome.calls],
+            "terminal_receipts": [
+                dataclasses.asdict(receipt) for receipt in outcome.terminal_receipts
+            ],
             "events": [event.model_dump(mode="json") for event in outcome.events],
             "counts": dict(outcome.counts),
             "conversation": (

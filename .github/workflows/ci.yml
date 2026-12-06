@@ -14,6 +14,8 @@ jobs:
       matrix:
         harbor: ["0.23.0", "0.24.0"]
         inspect: ["0.3.278", "latest"]
+    env:
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -25,6 +27,8 @@ jobs:
           uv sync --all-extras --group dev
           if [ "${{ matrix.inspect }}" = "latest" ]; then uv pip install --upgrade inspect-ai; else uv pip install "inspect-ai==${{ matrix.inspect }}"; fi
           uv pip install "harbor==${{ matrix.harbor }}"
+      - name: Show installed versions
+        run: uv pip show inspect-ai harbor
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run basedpyright
@@ -38,4 +42,6 @@ jobs:
           done
           uv run --all-extras --group dev python tools/compare_assertions.py --reference "$RUNNER_TEMP/hawk-tests" --candidate tests \
             --rename hawk_relay=sandbox_agent_proxy --rename relay_environment=environment --rename relay_agent=agent --allow tools/hawk-only-tests.txt
+      - name: Show installed versions before the last pytest step
+        run: uv pip show inspect-ai harbor
       - run: sudo "$(uv run which python)" -m pytest tests/test_relay_environment.py -p no:cacheprovider -q

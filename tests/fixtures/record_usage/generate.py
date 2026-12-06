@@ -1,10 +1,10 @@
 """Write the record-usage branch's records that ``test_trial_relay`` compares byte for byte.
 
-``test_the_new_fields_at_their_defaults_keep_record_usages_records`` checks that a config
-setting none of the fields added after the record-usage branch (28c74cff) records every
-call, and writes full mode's outcome.json, as that branch's code did. This script made its
-two fixtures, beside it, by running the test's own calls (``_recorded_calls``, under the
-test's frozen relay clock) on 28c74cff's package source:
+``test_the_new_fields_at_their_defaults_keep_record_usages_records`` compares each
+call's record with this branch's bytes. Its outcome comparison adds only the later
+``terminal_receipts`` field and ``unconverted_calls`` count to this raw fixture.
+This script made the two raw fixtures beside it with the test's own calls
+(``_recorded_calls``, under its frozen relay clock) on 28c74cff's package source:
 
 - ``records.jsonl``: each call's record as the relay serializes it, one per line;
 - ``outcome.json``: the outcome.json full mode writes, every key but Inspect's ``events``.

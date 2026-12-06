@@ -491,6 +491,7 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         "agent_calls": 2,
         "failed_calls": 0,
         "refused_calls": 0,
+        "unconverted_calls": 0,
         "verifier_calls": 1,
     }
     assert any(

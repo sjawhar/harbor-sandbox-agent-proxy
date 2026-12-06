@@ -308,6 +308,7 @@ class RelayAgent(harbor_agent_base.BaseAgent):
                     "verifier_calls": 0,
                     "failed_calls": 0,
                     "refused_calls": 0,
+                    "unconverted_calls": 0,
                 },
                 dropped_betas=frozenset(),
                 refusal_reason=None,

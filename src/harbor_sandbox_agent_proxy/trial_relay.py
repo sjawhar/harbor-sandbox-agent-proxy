@@ -37,6 +37,7 @@ from .outcome import EventSink, RelayOutcome, TrialIdentity
 from .proxy import sandbox_model_proxy
 from .relay import (
     GATEWAY_TIMEOUT,
+    RecordedByteCapReceipt,
     RelayCall,
     RelayPhase,
     RelayPolicy,
@@ -85,13 +86,22 @@ class TrialRelay:
             "verifier_calls": 0,
             "failed_calls": 0,
             "refused_calls": 0,
+            "unconverted_calls": 0,
         }
     )
     _dropped_betas: set[str] = dataclasses.field(default_factory=set)
+    _terminal_receipts: dict[RelayPhase, RecordedByteCapReceipt] = dataclasses.field(
+        default_factory=dict
+    )
     _selector: BridgeConversationSelector = dataclasses.field(
         default_factory=BridgeConversationSelector
     )
     _answered_agent_events: list[inspect_ai.event.ModelEvent] = dataclasses.field(
+        default_factory=list
+    )
+    # Each answered agent call whose event did not convert: its index in `calls`, its
+    # method and the type of the converter's error.
+    _unconverted_agent_calls: list[tuple[int, str, str]] = dataclasses.field(
         default_factory=list
     )
     _checked_conversation: list[inspect_ai.model.ChatMessage] | None = None
@@ -170,6 +180,16 @@ class TrialRelay:
         selected = self._selector.selected
         if self.config.record == "usage":
             self.refusal_reason = "the conversation is not recorded in usage mode"
+            self.verifier_conversation = {"refused": self.refusal_reason}
+            return
+        if self._unconverted_agent_calls:
+            index, method, error_type = self._unconverted_agent_calls[0]
+            self.refusal_reason = (
+                f"the relay could not convert {len(self._unconverted_agent_calls)} "
+                + "answered agent call(s), so the conversation it selects could leave "
+                + f"them out; the first is calls[{index}], a {method} call whose "
+                + f"conversion raised {error_type}"
+            )
             self.verifier_conversation = {"refused": self.refusal_reason}
             return
         if self._answered_agent_calls == 0 or selected is None:
@@ -254,6 +274,7 @@ class TrialRelay:
             record_error=repr(self.record_error)
             if self.record_error is not None
             else None,
+            terminal_receipts=tuple(self._terminal_receipts.values()),
         )
 
     def current_policy(self) -> tuple[RelayPhase, RelayPolicy]:
@@ -313,6 +334,7 @@ class TrialRelay:
                                 self.route,
                                 record=self.record,
                                 client=client,
+                                record_terminal_receipt=self.record_terminal_receipt,
                             ),
                             port=self.port,
                             bridged_tools=self._bridged_tools,
@@ -420,6 +442,11 @@ class TrialRelay:
         """Count one call, pass its model event to the sink live, and append its token
         usage to usage.jsonl; keep no call or event in memory.
 
+        A call counts as ``record`` counts it in full mode: one the gateway answered but
+        whose request or response does not convert counts in ``unconverted_calls``, not
+        in ``failed_calls``, and not as an answered agent call, and its line writes the
+        counts its answer reported.
+
         Under ``usage_detail`` a model call's line also carries seven keys (a refused
         tool call's line does not): ``caller_model``, the declared model the host's route
         names (``Route.caller_model``), written only when a declaration names it, as
@@ -448,12 +475,16 @@ class TrialRelay:
             if event is None:
                 self._counts["refused_calls"] += 1
             else:
-                if event.error is not None:
+                error_type = model_events.conversion_error_type(event)
+                if error_type is not None:
+                    self._counts["unconverted_calls"] += 1
+                elif event.error is not None:
                     self._counts["failed_calls"] += 1
                 if (
                     self.phase == "agent"
                     and call.phase == "agent"
-                    and _answered(call, event)
+                    and model_events.answered_body(call) is not None
+                    and error_type is None
                 ):
                     self._answered_agent_calls += 1
                 usage = None if event.output is None else event.output.usage
@@ -483,11 +514,18 @@ class TrialRelay:
                 self.record_error = error
             raise
 
+    def record_terminal_receipt(self, receipt: RecordedByteCapReceipt) -> None:
+        """Keep at most the first recorded-byte-cap receipt for each phase."""
+        self._terminal_receipts.setdefault(receipt.phase, receipt)
+
     async def record(self, call: RelayCall) -> None:
         """Append one call and its Inspect events, preserving the first sink failure."""
         if self.config.record == "usage":
             await self._record_usage(call)
             return
+        # Its index is taken at the append: calls of concurrent requests may be appended
+        # while this one's events are converted.
+        index = len(self.calls)
         self.calls.append(call)
         self._counts[f"{call.phase}_calls"] += 1
         self._dropped_betas.update(
@@ -500,22 +538,32 @@ class TrialRelay:
             if event is None:
                 self._counts["refused_calls"] += 1
                 return
-            if event.error is not None:
+            # The caller got the gateway's answer by the rule the event conversion reads
+            # too (`model_events.answered_body`); the conversion names the error type of
+            # such a call whose request or response did not convert.
+            answered = model_events.answered_body(call) is not None
+            error_type = model_events.conversion_error_type(event)
+            if error_type is not None:
+                self._counts["unconverted_calls"] += 1
+            elif event.error is not None:
                 self._counts["failed_calls"] += 1
-            if (
-                self.phase == "agent"
-                and call.phase == "agent"
-                and _answered(call, event)
-            ):
-                if self._answered_agent_events:
-                    for tool_event in model_events.tool_events_between(
-                        self._answered_agent_events[-1], event.input
-                    ):
-                        self.events.append(tool_event)
-                        await self.sink.record(tool_event)
-                self._selector.observe(event.input, event.output)
-                self._answered_agent_events.append(event)
-                self._answered_agent_calls += 1
+            if self.phase == "agent" and call.phase == "agent" and answered:
+                if error_type is not None:
+                    # The selector never sees this call, so `end_agent_phase` refuses
+                    # the verifier's conversation for it.
+                    self._unconverted_agent_calls.append(
+                        (index, call.method, error_type)
+                    )
+                else:
+                    if self._answered_agent_events:
+                        for tool_event in model_events.tool_events_between(
+                            self._answered_agent_events[-1], event.input
+                        ):
+                            self.events.append(tool_event)
+                            await self.sink.record(tool_event)
+                    self._selector.observe(event.input, event.output)
+                    self._answered_agent_events.append(event)
+                    self._answered_agent_calls += 1
             self.events.append(event)
             await self.sink.record(event)
         except Exception as error:
@@ -575,10 +623,6 @@ def phase_guarded_tool(
         max_output=inner.max_output,
         options=inner.options,
     ).as_tool()
-
-
-def _answered(call: RelayCall, event: inspect_ai.event.ModelEvent) -> bool:
-    return call.status is not None and 200 <= call.status < 300 and event.error is None
 
 
 # usage.jsonl carries no free text from a request or a refusal (a refusal message can
@@ -866,11 +910,13 @@ def _checked_usage(
 
 
 async def _error_usage(call: RelayCall) -> inspect_ai.model.ModelUsage | None:
-    """The usage an unanswered call's response reports, normalised as an answered call's.
+    """The usage the response of a call whose event errored reports, normalised as an
+    answered call's: an unanswered call's error body, or the answer of a call whose
+    request or response does not convert.
 
-    Full recording keeps an error response's body, and its reader counts the usage the
-    body reports; usage mode must not drop those tokens. Only the checked fields reach
-    the converter: no other provider data, however large, is passed to it.
+    Full recording keeps that body, and its reader counts the usage the body reports;
+    usage mode must not drop those tokens. Only the checked fields reach the converter:
+    no other provider data, however large, is passed to it.
     """
     found = _usage_source(call)
     body = _USAGE_ONLY_BODIES.get(call.method)

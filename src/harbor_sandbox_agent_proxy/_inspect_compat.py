@@ -21,9 +21,10 @@ from inspect_ai.util import (
 )
 from pydantic import JsonValue
 
-TESTED_RANGE = ("0.3.278", "0.3.285")
+TESTED_RANGE = ("0.3.278", "0.3.295")
 
 __all__ = [
+    "BridgePolicyError",
     "Descent",
     "ExecRemoteStreamingOptions",
     "MODEL_SERVICE",
@@ -84,6 +85,10 @@ PROVIDER_ERROR_KEY = cast(
 provider_error_payload = cast(
     Callable[[Exception], Mapping[str, JsonValue]],
     _inspect_value("inspect_ai.agent._bridge._errors", "provider_error_payload"),
+)
+BridgePolicyError = cast(
+    type[Exception],
+    _inspect_value("inspect_ai.agent._bridge._errors", "BridgePolicyError"),
 )
 monitor_failure = cast(
     Callable[..., Coroutine[Any, Any, None]],

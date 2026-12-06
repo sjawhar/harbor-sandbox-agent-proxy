@@ -16,8 +16,8 @@ on a particular host.
 
 The package supports `inspect-ai>=0.3.278`. It centralizes every private Inspect
 import in `_inspect_compat.py`; a moved private name raises an import error that names
-the incompatible symbol. It is tested with Inspect AI 0.3.278 and 0.3.285, and with
-Harbor 0.23.0 and 0.24.0.
+the incompatible symbol. It is tested with Inspect AI 0.3.278, 0.3.285 and 0.3.295,
+and with Harbor 0.23.0 and 0.24.0.
 
 ## Status
 
@@ -79,7 +79,7 @@ and its record keeps, beside the error, the last input and cache counts and the 
 stop the stream reported. An event that leaves one out does not erase it; one that
 sends it as null makes it unknown. Its usage line writes those counts and that stop,
 and `output_tokens` as null: no failed stream gives a final output count. With none of
-these set, every record and usage line is as before.
+these set, they change no record and no usage line.
 
 `RelayEnvironment` defines four methods a host can override:
 
@@ -108,6 +108,18 @@ installed agent's minted caller key before setup and before each run phase, then
 every key the relay creates; `outcome` is its `RelayOutcome`. A custom event sink can
 read both when it closes the outcome. Inspect event metadata is stored under the
 `sandbox_agent_proxy` key.
+
+`RelayOutcome.terminal_receipts` is an empty-by-default tuple of frozen
+`RecordedByteCapReceipt` records. The relay keeps one receipt per phase on the first
+recorded-byte-cap refusal, even when no more call payloads can be recorded. Each
+receipt contains only `kind` (`relay_recorded_cap`), `phase` (`agent` or `verifier`),
+`time` (UTC Unix seconds as a float), `recorded_bytes`, and `cap`. A request that
+cannot fit the remaining recording allowance also produces a receipt when the
+recorded total is below the cap. The default JSON sink writes these same fields
+under `terminal_receipts`, separately from call payloads. Receipts do not change
+which calls are forwarded, any cap, or payload recording; other refusals do not
+produce recorded-byte-cap receipts. Hosts using `relay_methods` directly can
+receive them through its optional synchronous `record_terminal_receipt` callback.
 
 ```toml
 [metadata.sandbox_agent_proxy]
