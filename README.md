@@ -17,7 +17,9 @@ on a particular host.
 The package supports `inspect-ai>=0.3.278`. It centralizes every private Inspect
 import in `_inspect_compat.py`; a moved private name raises an import error that names
 the incompatible symbol. It is tested with Inspect AI 0.3.278, 0.3.285 and 0.3.295,
-and with Harbor 0.23.0 and 0.24.0.
+and with Harbor 0.23.0 and 0.24.0. It requires pydantic 2.13 or later: `RelayCall`
+leaves each detail field out of its serialization while the field holds its default,
+with pydantic's `Field(exclude_if=...)`.
 
 ## Status
 
@@ -59,6 +61,56 @@ default host, or name a subclass that overrides the host seam:
 }
 ```
 
+`record` chooses what the relay keeps. With `"full"` (the default), it retains recorded
+call payloads and Inspect events for the outcome and the verifier's conversation. With `"usage"` it
+keeps neither: the outcome's `calls` and `events` stay empty, so outcome.json holds no
+request or response, and the verifier's conversation is refused. The event sink still
+receives each model event as it happens. Each model call the relay records, and each
+bridged tool call refused outside the agent's turn, appends one line of usage metadata
+to `sandbox-agent-proxy/usage.jsonl`:
+
+* A model call's line holds `call_id` and `call_id_source` (`header` when the call's
+  `x-bet-eval-call-id` upstream header, which a host's route can set, is a token of at
+  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`), `dialect`,
+  `trial`, `phase`, `ts_request`, `ts_response`, `model` (null unless a declaration
+  names it), `status`, `refused`, the four token counts `input_tokens`,
+  `output_tokens`, `cache_write_tokens` and `cache_read_tokens`, and `request_bytes`,
+  `response_bytes` and `recorded_bytes`. A count the provider did not report as a
+  non-negative integer is null, and so is every count of a call with no usable usage.
+* A refused tool call's line holds `call_id`, `call_id_source`, `trial`, `phase`,
+  `kind` (`tool_refused`), `tool` (null unless a bridged server serves it) and
+  `refused`.
+* `refused` is null or one of the closed codes `unauthenticated`,
+  `model_not_declared`, `call_cap`, `recorded_bytes_cap`, `request_too_large`,
+  `request_rejected` and `tool_outside_agent_phase`. A refusal the relay makes itself
+  is matched on its whole reason, so the model a caller names never selects another
+  code.
+
+No line holds a request, a response, a message or a tool's arguments. Every string value
+has each protected value replaced with `[REDACTED]` before the line is written.
+
+The relay retries a transient upstream failure until a call has made `max_attempts`
+attempts (4 by default, at most 100; 1 gives the agent every answer, a retryable one
+too). Each forwarded call records the response headers that `recorded_response_headers`
+names (none by default), also when a transport error cuts the response after it opened,
+streamed or not. Naming `retry-after` also ends the message of an error answer that
+carried one with `(retry-after: "<value>")`, the header's value as a JSON string, so
+the agent's own client can wait as the upstream asked; a transport failure's message
+never ends so.
+`usage_detail` (false by default) makes each call record a transport failure's class,
+the upstream's id for its answer, and the declared model its route matched when the
+host's route names it (`Route.caller_model`; the default route names none). It also
+makes each model call's usage line carry seven more keys: `caller_model`,
+`upstream_model`, `response_headers`, `stop_reason`, `stop_category`,
+`transport_failure` and `response_id`; a refused tool call's line keeps its own keys.
+Under it, a Messages stream that fails after it started (an error event, no
+`message_stop`, a malformed event or a transport error) keeps its `message_start` id,
+and its record keeps, beside the error, the last input and cache counts and the last
+stop the stream reported. An event that leaves one out does not erase it; one that
+sends it as null makes it unknown. Its usage line writes those counts and that stop,
+and `output_tokens` as null: no failed stream gives a final output count. With none of
+these set, they change no record and no usage line.
+
 `RelayEnvironment` defines four methods a host can override:
 
 * `route(call)` selects the permitted call's `Route`. The default matches a declared
@@ -68,7 +120,10 @@ default host, or name a subclass that overrides the host seam:
   (`ANTHROPIC_BASE_URL`; `OPENAI_BASE_URL` or `OPENAI_API_BASE`; or
   `GOOGLE_BASE_URL`) or its public endpoint. It raises `RouteRefused` for a model that
   is not declared and `RuntimeError` when its provider has no host key. A host may
-  raise `RouteRefused` to deny a call; other route errors propagate.
+  raise `RouteRefused` to deny a call; other route errors propagate. A host that sends
+  another model name upstream than the declared one sets `Route.caller_model` to the
+  declared model it matched, so, under `usage_detail`, the call's record keeps both
+  names.
 * `protected_values()` returns values that must neither enter the sandbox nor appear
   in records. The default returns the configured default-route keys.
 * `open_event_sink(trial)` opens the destination for the trial's Inspect events. The

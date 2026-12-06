@@ -13,6 +13,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Collection, Sequence
 from typing import Awaitable
@@ -33,7 +34,7 @@ from . import model_events
 from .config import RelayConfig
 from .connection import AgentConnection, served_connection_env
 from .conversation import BridgeConversationSelector
-from .outcome import EventSink, RelayOutcome, TrialIdentity
+from .outcome import EventSink, RelayOutcome, TrialIdentity, redact
 from .proxy import sandbox_model_proxy
 from .relay import (
     GATEWAY_TIMEOUT,
@@ -44,7 +45,7 @@ from .relay import (
     mint_caller_key,
     relay_methods,
 )
-from .routing import RouteCall
+from .routing import RequestDialect, RouteCall
 from .sandbox_adapter import HarborSandboxEnvironment
 from .sandbox_binding import bind_sandbox_environment
 from .task_metadata import BridgedMcpServer
@@ -178,6 +179,10 @@ class TrialRelay:
         self.verifier_key = mint_caller_key()
         self._caller_keys.add(self.verifier_key)
         selected = self._selector.selected
+        if self.config.record == "usage":
+            self.refusal_reason = "the conversation is not recorded in usage mode"
+            self.verifier_conversation = {"refused": self.refusal_reason}
+            return
         if self._unconverted_agent_calls:
             index, method, error_type = self._unconverted_agent_calls[0]
             self.refusal_reason = (
@@ -299,6 +304,9 @@ class TrialRelay:
             max_request_bytes=self.config.max_request_bytes,
             max_calls=self.config.max_calls,
             max_recorded_bytes=self.config.max_recorded_bytes,
+            max_attempts=self.config.max_attempts,
+            recorded_response_headers=frozenset(self.config.recorded_response_headers),
+            usage_detail=self.config.usage_detail,
         )
 
     async def _hold_proxy(
@@ -379,8 +387,143 @@ class TrialRelay:
     async def _record_refused_tool_call(
         self, event: inspect_ai.event.ToolEvent
     ) -> None:
+        if self.config.record == "usage":
+            await self.sink.record(event)
+            allowed = {
+                inspect_ai.tool.ToolDef(tool).name
+                for spec in self._bridged_tools
+                for tool in spec.tools
+            }
+            self._append_usage_line(
+                {
+                    "call_id": uuid4().hex,
+                    "call_id_source": "generated",
+                    "trial": self.trial.name,
+                    "phase": self.phase,
+                    "kind": "tool_refused",
+                    "tool": event.function if event.function in allowed else None,
+                    "refused": "tool_outside_agent_phase",
+                }
+            )
+            return
         self.events.append(event)
         await self.sink.record(event)
+
+    def _append_usage_line(self, line: dict[str, object]) -> None:
+        # Every string value is redacted before the line is serialized, so a protected
+        # value the JSON text escapes is redacted too and the line stays valid JSON.
+        text = json.dumps(redact(line, self.protected_values()), sort_keys=True)
+        destination = self.trial.directory / "sandbox-agent-proxy" / "usage.jsonl"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+
+    def _declared_or_none(self, model: str | None, provider: str) -> str | None:
+        """``model`` when a declaration names it, bare or under ``provider``; else None."""
+        if model is not None and any(
+            declared in (model, f"{provider}/{model}")
+            for declared in self.config.declared_models
+        ):
+            return model
+        return None
+
+    def _usage_detail(self, call: RelayCall) -> dict[str, object]:
+        """The seven keys a usage line carries under ``usage_detail``."""
+        return {
+            "caller_model": self._declared_or_none(call.caller_model, call.provider),
+            "upstream_model": call.model,
+            "response_headers": call.response_headers,
+            **_stop(call),
+            "transport_failure": call.transport_failure,
+            "response_id": _token(call.response_id, limit=128),
+        }
+
+    def _count_call(self, call: RelayCall) -> None:
+        """Count ``call`` in its phase, and keep each ``anthropic-beta`` value its
+        confinement dropped."""
+        self._counts[f"{call.phase}_calls"] += 1
+        self._dropped_betas.update(
+            stripped.removeprefix("anthropic-beta:")
+            for stripped in call.stripped
+            if stripped.startswith("anthropic-beta:")
+        )
+
+    def _count_failure(self, event: inspect_ai.event.ModelEvent) -> str | None:
+        """Count ``event``'s call in ``unconverted_calls`` when the caller got an answer
+        whose request or response did not convert, else in ``failed_calls`` when the
+        event errored; return that conversion error's type name, else None."""
+        error_type = model_events.conversion_error_type(event)
+        if error_type is not None:
+            self._counts["unconverted_calls"] += 1
+        elif event.error is not None:
+            self._counts["failed_calls"] += 1
+        return error_type
+
+    async def _record_usage(self, call: RelayCall) -> None:
+        """Count one call, pass its model event to the sink live, and append its token
+        usage to usage.jsonl; keep no call or event in memory.
+
+        A call counts as ``record`` counts it in full mode: one the gateway answered but
+        whose request or response does not convert counts in ``unconverted_calls``, not
+        in ``failed_calls``, and not as an answered agent call, and its line writes the
+        counts its answer reported.
+
+        Under ``usage_detail`` a model call's line also carries seven keys (a refused
+        tool call's line does not): ``caller_model``, the declared model the host's route
+        names (``Route.caller_model``), written only when a declaration names it, as
+        ``model`` is; ``upstream_model``, the name the host's route selected to send
+        upstream, whatever it is, so a host that rewrites the model keeps both names;
+        ``response_headers``, only the headers the config names; ``stop_reason`` and
+        ``stop_category``, a Messages answer's ``stop_reason`` and
+        ``stop_details.category``; ``transport_failure``; and ``response_id``, the
+        upstream's id for its answer, kept when a stream it started ends in an error
+        event, fails to assemble or meets a transport error. A failed stream's counts
+        and stop are the ones it reported before it failed, its output count null.
+        With ``usage_detail`` false the line has only its base keys. A response header
+        the config names is kept in the call's record either way, so it grows the line's
+        ``recorded_bytes``.
+        """
+        self._count_call(call)
+        try:
+            event = await model_events.model_event_from_call(call)
+            usage = None
+            if event is None:
+                self._counts["refused_calls"] += 1
+            else:
+                error_type = self._count_failure(event)
+                if (
+                    self.phase == "agent"
+                    and call.phase == "agent"
+                    and model_events.answered_body(call) is not None
+                    and error_type is None
+                ):
+                    self._answered_agent_calls += 1
+                usage = event.output.usage
+                if usage is None and event.error is not None:
+                    usage = await _error_usage(call)
+                await self.sink.record(event)
+            line: dict[str, object] = {
+                **_call_id(call),
+                "dialect": _dialect(call),
+                "trial": self.trial.name,
+                "phase": call.phase,
+                "ts_request": call.ts_request.isoformat(),
+                "ts_response": call.ts_response.isoformat(),
+                "model": self._declared_or_none(call.model, call.provider),
+                "status": call.status,
+                "refused": _refusal_code(call.refused),
+                **_reported_counts(call, usage),
+                "request_bytes": len(json.dumps(call.request).encode("utf-8")),
+                "response_bytes": len(json.dumps(call.response).encode("utf-8")),
+                "recorded_bytes": len(call.model_dump_json().encode("utf-8")),
+            }
+            if self.config.usage_detail:
+                line.update(self._usage_detail(call))
+            self._append_usage_line(line)
+        except Exception as error:
+            if self.record_error is None:
+                self.record_error = error
+            raise
 
     def record_terminal_receipt(self, receipt: RecordedByteCapReceipt) -> None:
         """Keep at most the first recorded-byte-cap receipt for each phase."""
@@ -388,16 +531,14 @@ class TrialRelay:
 
     async def record(self, call: RelayCall) -> None:
         """Append one call and its Inspect events, preserving the first sink failure."""
+        if self.config.record == "usage":
+            await self._record_usage(call)
+            return
         # Its index is taken at the append: calls of concurrent requests may be appended
         # while this one's events are converted.
         index = len(self.calls)
         self.calls.append(call)
-        self._counts[f"{call.phase}_calls"] += 1
-        self._dropped_betas.update(
-            stripped.removeprefix("anthropic-beta:")
-            for stripped in call.stripped
-            if stripped.startswith("anthropic-beta:")
-        )
+        self._count_call(call)
         try:
             event = await model_events.model_event_from_call(call)
             if event is None:
@@ -407,11 +548,7 @@ class TrialRelay:
             # too (`model_events.answered_body`); the conversion names the error type of
             # such a call whose request or response did not convert.
             answered = model_events.answered_body(call) is not None
-            error_type = model_events.conversion_error_type(event)
-            if error_type is not None:
-                self._counts["unconverted_calls"] += 1
-            elif event.error is not None:
-                self._counts["failed_calls"] += 1
+            error_type = self._count_failure(event)
             if self.phase == "agent" and call.phase == "agent" and answered:
                 if error_type is not None:
                     # The selector never sees this call, so `end_agent_phase` refuses
@@ -488,6 +625,382 @@ def phase_guarded_tool(
         max_output=inner.max_output,
         options=inner.options,
     ).as_tool()
+
+
+# usage.jsonl carries no free text from a request or a refusal (a refusal message can
+# echo the request's model field, which a caller may set to its key): only these codes.
+USAGE_REFUSAL_CODES = frozenset(
+    {
+        "unauthenticated",
+        "model_not_declared",
+        "call_cap",
+        "recorded_bytes_cap",
+        "request_too_large",
+        "request_rejected",
+        "tool_outside_agent_phase",
+    }
+)
+
+
+USAGE_DIALECTS = frozenset(dialect.value for dialect in RequestDialect)
+_CALL_ID_HEADER = "x-bet-eval-call-id"
+
+
+def _call_id(call: RelayCall) -> dict[str, str]:
+    """The host's own call id when the call carried one (a bounded token), else a fresh id."""
+    for key, value in call.headers.items():
+        if key.lower() == _CALL_ID_HEADER and _token(value, limit=128) is not None:
+            return {"call_id": value, "call_id_source": "header"}
+    return {"call_id": uuid4().hex, "call_id_source": "generated"}
+
+
+def _dialect(call: RelayCall) -> str | None:
+    value = str(getattr(call.dialect, "value", call.dialect))
+    return value if value in USAGE_DIALECTS else None
+
+
+def _stop(call: RelayCall) -> dict[str, str | None]:
+    """A Messages answer's ``stop_reason`` and ``stop_details.category`` (a stream's from
+    its assembled message, or from what it reported before it failed), each only as a
+    short token; null where the answer names none and for every other dialect."""
+    reason: object = None
+    category: object = None
+    if call.dialect == RequestDialect.MESSAGES and isinstance(call.response, dict):
+        reason = call.response.get("stop_reason")
+        details = call.response.get("stop_details")
+        if isinstance(details, dict):
+            category = details.get("category")
+    return {"stop_reason": _token(reason), "stop_category": _token(category)}
+
+
+def _token(value: object, *, limit: int = 64) -> str | None:
+    """``value`` when it is a provider's short code or id, never free text; else None."""
+    if (
+        isinstance(value, str)
+        and 0 < len(value) <= limit
+        and all(c.isalnum() or c in "-_.:" for c in value)
+    ):
+        return value
+    return None
+
+
+_Path = tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _UsageSource:
+    """Every raw field a dialect's Inspect converter reads into the written counts.
+
+    ``required`` maps each written count to its provider field; ``optional`` are the
+    other count fields that feed the split (cache, thoughts); ``within`` says which of
+    them a total must cover; ``iterations`` is Anthropic's per-iteration usage list,
+    which Inspect sums instead of the top-level pair when it is present.
+    """
+
+    key: str
+    required: dict[str, str]
+    optional: tuple[_Path, ...] = ()
+    within: tuple[tuple[str, tuple[_Path, ...]], ...] = ()
+    iterations: bool = False
+
+
+_CHAT_CACHE: tuple[_Path, ...] = (
+    ("prompt_tokens_details", "cached_tokens"),
+    ("prompt_tokens_details", "cache_write_tokens"),
+)
+_RESPONSES_CACHE: tuple[_Path, ...] = (
+    ("input_tokens_details", "cached_tokens"),
+    ("input_tokens_details", "cache_write_tokens"),
+)
+_ITERATION_COUNTS = ("input_tokens", "output_tokens")
+_ITERATION_OPTIONAL = ("cache_creation_input_tokens", "cache_read_input_tokens")
+_MAX_ITERATIONS = 1024
+
+# A count the provider did not report as a non-negative integer (absent, a bool, a
+# negative, a float or a string) is never written as a measured count: Inspect's
+# converters default an absent count to 0 and do not check types, signs or totals.
+_USAGE_SOURCES: dict[RequestDialect, _UsageSource] = {
+    RequestDialect.MESSAGES: _UsageSource(
+        "usage",
+        {"input_tokens": "input_tokens", "output_tokens": "output_tokens"},
+        optional=(("cache_creation_input_tokens",), ("cache_read_input_tokens",)),
+        iterations=True,
+    ),
+    RequestDialect.CHAT_COMPLETIONS: _UsageSource(
+        "usage",
+        {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens"},
+        optional=_CHAT_CACHE,
+        within=(("prompt_tokens", _CHAT_CACHE),),
+    ),
+    RequestDialect.RESPONSES: _UsageSource(
+        "usage",
+        {"input_tokens": "input_tokens", "output_tokens": "output_tokens"},
+        optional=_RESPONSES_CACHE,
+        within=(("input_tokens", _RESPONSES_CACHE),),
+    ),
+    RequestDialect.GEMINI: _UsageSource(
+        "usageMetadata",
+        {"input_tokens": "promptTokenCount", "output_tokens": "candidatesTokenCount"},
+        optional=(("cachedContentTokenCount",), ("thoughtsTokenCount",)),
+        within=(("promptTokenCount", (("cachedContentTokenCount",),)),),
+    ),
+}
+
+# The smallest body each converter accepts around a usage object, so an error
+# response's usage is normalised by the same Inspect converter as an answered call's.
+_USAGE_ONLY_BODIES: dict[str, dict[str, pydantic.JsonValue]] = {
+    "generate_anthropic": {
+        "id": "usage",
+        "type": "message",
+        "role": "assistant",
+        "model": "usage",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+    },
+    "generate_completions": {
+        "id": "usage",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "usage",
+        "choices": [],
+    },
+    "generate_responses": {
+        "id": "usage",
+        "object": "response",
+        "created_at": 0,
+        "model": "usage",
+        "output": [],
+        "status": "incomplete",
+        "parallel_tool_calls": False,
+        "tool_choice": "auto",
+        "tools": [],
+    },
+    "generate_google": {"candidates": []},
+}
+
+# Fields the SDK's usage schema requires but no written count is read from.
+_USAGE_SCHEMA_DEFAULTS: dict[str, dict[str, pydantic.JsonValue]] = {
+    "generate_completions": {"total_tokens": 0},
+    "generate_responses": {
+        "total_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    },
+}
+_COUNT_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_write_tokens",
+    "cache_read_tokens",
+)
+_MISSING = object()
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _at(raw: dict[str, pydantic.JsonValue], path: _Path) -> object:
+    """The value at ``path``; ``_MISSING`` when absent, and ``raw`` itself (never a
+    count) when a container on the way is present but not an object."""
+    value: object = raw
+    for part in path:
+        if value is None:
+            return _MISSING
+        if not isinstance(value, dict):
+            return raw
+        value = value.get(part, _MISSING)  # pyright: ignore[reportUnknownMemberType]
+        if value is _MISSING:
+            return _MISSING
+    return value
+
+
+def _usage_source(
+    call: RelayCall,
+) -> tuple[_UsageSource, dict[str, pydantic.JsonValue]] | None:
+    """The dialect's usage source and the response's raw usage object, if it has one."""
+    try:
+        source = _USAGE_SOURCES[RequestDialect(call.dialect)]
+    except (KeyError, ValueError):
+        return None
+    raw = call.response.get(source.key) if isinstance(call.response, dict) else None
+    return (source, raw) if isinstance(raw, dict) else None
+
+
+def _iterations(raw: dict[str, pydantic.JsonValue]) -> list[pydantic.JsonValue] | None:
+    """Anthropic's iteration list as Inspect reads it, checked; None when invalid.
+
+    Inspect decides provenance first: when any entry is a ``fallback_message``, the
+    written counts come from the top-level pair and the entries feed none of them (a
+    declined attempt may have no output count), so only the list's shape is checked and
+    nothing is kept. Otherwise the entries are compaction iterations, which Inspect sums
+    instead of the top-level pair, so every entry's counts must be valid.
+    """
+    iterations = raw.get("iterations")
+    if iterations is None:
+        return []
+    if not isinstance(iterations, list) or len(iterations) > _MAX_ITERATIONS:
+        return None
+    kinds: list[str | None] = []
+    for item in iterations:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("type")
+        if kind is not None and not (isinstance(kind, str) and len(kind) <= 64):
+            return None
+        kinds.append(kind)
+    if "fallback_message" in kinds:
+        return []
+    kept: list[pydantic.JsonValue] = []
+    for item, kind in zip(iterations, kinds, strict=True):
+        assert isinstance(item, dict)
+        if not all(_is_count(item.get(f)) for f in _ITERATION_COUNTS):
+            return None
+        optional = {f: item[f] for f in _ITERATION_OPTIONAL if item.get(f) is not None}
+        if not all(_is_count(v) for v in optional.values()):
+            return None
+        kept.append(
+            {
+                **({} if kind is None else {"type": kind}),
+                **{f: item[f] for f in _ITERATION_COUNTS},
+                **optional,
+            }
+        )
+    return kept
+
+
+def _checked_usage(
+    source: _UsageSource, raw: dict[str, pydantic.JsonValue]
+) -> tuple[dict[str, pydantic.JsonValue], set[str]] | None:
+    """The raw usage reduced to the fields the converter reads, each checked, and the
+    written counts whose required field is invalid; None when a contributor or a total
+    is invalid, so the row's counts stay unread."""
+    unread = {k for k, f in source.required.items() if not _is_count(raw.get(f))}
+    usage: dict[str, pydantic.JsonValue] = {
+        f: value if isinstance(value := raw.get(f), int) and _is_count(value) else 0
+        for f in source.required.values()
+    }
+    for path in source.optional:
+        value = _at(raw, path)
+        if value is _MISSING or value is None:
+            continue
+        if not _is_count(value):
+            return None
+        node = usage
+        for part in path[:-1]:
+            child = node.setdefault(part, {})
+            assert isinstance(child, dict)
+            node = child
+        node[path[-1]] = value  # pyright: ignore[reportArgumentType]
+    for total, parts in source.within:
+        values = [_at(raw, p) for p in parts]
+        covered = sum(v for v in values if isinstance(v, int))
+        if _is_count(raw.get(total)) and covered > usage[total]:  # pyright: ignore[reportOperatorIssue]
+            return None
+    if source.iterations:
+        iterations = _iterations(raw)
+        if iterations is None:
+            return None
+        if iterations:
+            usage["iterations"] = iterations
+    return usage, unread
+
+
+async def _error_usage(call: RelayCall) -> inspect_ai.model.ModelUsage | None:
+    """The usage the response of a call whose event errored reports, normalised as an
+    answered call's: an unanswered call's error body, or the answer of a call whose
+    request or response does not convert.
+
+    Full recording keeps that body, and its reader counts the usage the body reports;
+    usage mode must not drop those tokens. Only the checked fields reach the converter:
+    no other provider data, however large, is passed to it.
+    """
+    found = _usage_source(call)
+    body = _USAGE_ONLY_BODIES.get(call.method)
+    if found is None or body is None:
+        return None
+    source, raw = found
+    checked = _checked_usage(source, raw)
+    if checked is None:
+        return None
+    usage = checked[0]
+    for name, default in _USAGE_SCHEMA_DEFAULTS.get(call.method, {}).items():
+        given = usage.get(name)
+        if isinstance(default, dict):
+            usage[name] = {**default, **(given if isinstance(given, dict) else {})}
+        else:
+            usage.setdefault(name, default)
+    return await model_events.response_usage(call, {**body, source.key: usage})
+
+
+def _reported_counts(
+    call: RelayCall, usage: inspect_ai.model.ModelUsage | None
+) -> dict[str, int | None]:
+    """The four written counts: the converted split, with every count the provider did
+    not validly report, and every split built on an invalid source, written as null."""
+    unread: dict[str, int | None] = dict.fromkeys(_COUNT_KEYS)
+    if usage is None:
+        return unread
+    counts: dict[str, int | None] = {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cache_write_tokens": usage.input_tokens_cache_write,
+        "cache_read_tokens": usage.input_tokens_cache_read,
+    }
+    found = _usage_source(call)
+    if found is None:
+        if call.dialect == RequestDialect.GEMINI:
+            counts["input_tokens"] = counts["output_tokens"] = None
+    else:
+        checked = _checked_usage(*found)
+        if checked is None:
+            return unread
+        for key in checked[1]:
+            counts[key] = None
+    if not all(value is None or _is_count(value) for value in counts.values()):
+        return unread
+    return counts
+
+
+# Quoted caller and declaration strings in model-refusal messages.
+_QUOTED = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+
+# Closed message forms from ``relay._Call`` and the model-declaration checks in
+# routing and relay. Each is matched whole after the "<method>: " prefix.
+# An unrecognized host-policy reason maps to request_rejected.
+_OWN_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"caller is not authenticated"), "unauthenticated"),
+    (re.compile(r"per-phase call cap of \d+ reached"), "call_cap"),
+    (re.compile(r"per-phase recorded-byte cap of \d+ reached"), "recorded_bytes_cap"),
+    (
+        re.compile(r"request of \d+ bytes exceeds the per-phase request cap of \d+"),
+        "request_too_large",
+    ),
+    (
+        re.compile(
+            rf"model (?:None|{_QUOTED}) is not one the launch declared for this phase "
+            rf"\(\[(?:{_QUOTED}(?:, {_QUOTED})*)?\]\)"
+        ),
+        "model_not_declared",
+    ),
+    (
+        re.compile(
+            rf"model {_QUOTED} is not one the launch declared for the [a-z]+ endpoint"
+        ),
+        "model_not_declared",
+    ),
+)
+
+
+def _refusal_code(refused: str | None) -> str | None:
+    if refused is None:
+        return None
+    reason = refused.partition(": ")[2]
+    for pattern, code in _OWN_REFUSALS:
+        if pattern.fullmatch(reason):
+            return code
+    return "request_rejected"
 
 
 def _assistant_key(message: inspect_ai.model.ChatMessageAssistant) -> str:

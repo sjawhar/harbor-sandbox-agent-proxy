@@ -36,8 +36,9 @@ class RelayOutcome:
     phase), ``refused_calls`` (a refused caller, which has no event),
     ``unconverted_calls`` (a call whose caller got the gateway's answer, but whose request
     or response does not convert) and ``failed_calls`` (every other call with an errored
-    event). ``answered_agent_calls`` counts the answered agent calls whose event converted:
-    the calls the conversation selector saw, so it leaves out each unconverted call.
+    event). ``answered_agent_calls`` counts the answered agent calls whose event converted,
+    so it leaves out each unconverted call; in full recording, these are the calls the
+    conversation selector saw.
     """
 
     mode: Literal["relay", "runner-loop"]
@@ -104,12 +105,14 @@ class JsonOutcomeSink:
             "record_error": outcome.record_error,
         }
         destination.write_text(
-            json.dumps(_redact(payload, self.protected()), sort_keys=True),
+            json.dumps(redact(payload, self.protected()), sort_keys=True),
             encoding="utf-8",
         )
 
 
-def _redact(value: object, secrets: Collection[str]) -> object:
+def redact(value: object, secrets: Collection[str]) -> object:
+    """``value`` with each of ``secrets`` replaced by ``[REDACTED]`` in every string it
+    holds, in lists and dict values at any depth; dict keys are kept as they are."""
     if isinstance(value, str):
         result = value
         for secret in secrets:
@@ -117,7 +120,7 @@ def _redact(value: object, secrets: Collection[str]) -> object:
                 result = result.replace(secret, "[REDACTED]")
         return result
     if isinstance(value, list):
-        return [_redact(item, secrets) for item in value]
+        return [redact(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {key: _redact(item, secrets) for key, item in value.items()}
+        return {key: redact(item, secrets) for key, item in value.items()}
     return value
