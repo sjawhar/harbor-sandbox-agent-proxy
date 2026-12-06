@@ -35,9 +35,9 @@ harbor = [
     "mcp>=1.23.0",
 ]
 providers = [
-    "anthropic>=1.5.0",
-    "google-genai>=1.69.0",
-    "openai>=3.1.0",
+    "anthropic>=2.0.0",
+    "google-genai>=3.3.0",
+    "openai>=3.4.0",
 ]
 
 [build-system]
@@ -84,4 +84,4 @@ lint.pydocstyle.convention = "google"
 "**/conftest.py" = ["ANN0", "ANN2"]
 
 [tool.uv]
-override-dependencies = ["openai>=3.1.0"]
+override-dependencies = ["openai>=3.4.0"]
