@@ -963,9 +963,12 @@ def _reported_counts(
     return counts
 
 
-# The refusals the relay makes itself (``relay._Call``), each matched whole after the
-# "<method>: " that starts every refusal, so a caller's model that a model refusal
-# repeats never selects one of their codes.
+# Quoted caller and declaration strings in model-refusal messages.
+_QUOTED = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+
+# Closed message forms from ``relay._Call`` and the model-declaration checks in
+# routing and relay. Each is matched whole after the "<method>: " prefix.
+# An unrecognized host-policy reason maps to request_rejected.
 _OWN_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"caller is not authenticated"), "unauthenticated"),
     (re.compile(r"per-phase call cap of \d+ reached"), "call_cap"),
@@ -973,6 +976,19 @@ _OWN_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"request of \d+ bytes exceeds the per-phase request cap of \d+"),
         "request_too_large",
+    ),
+    (
+        re.compile(
+            rf"model (?:None|{_QUOTED}) is not one the launch declared for this phase "
+            rf"\(\[(?:{_QUOTED}(?:, {_QUOTED})*)?\]\)"
+        ),
+        "model_not_declared",
+    ),
+    (
+        re.compile(
+            rf"model {_QUOTED} is not one the launch declared for the [a-z]+ endpoint"
+        ),
+        "model_not_declared",
     ),
 )
 
@@ -984,8 +1000,6 @@ def _refusal_code(refused: str | None) -> str | None:
     for pattern, code in _OWN_REFUSALS:
         if pattern.fullmatch(reason):
             return code
-    if "model" in refused and "declared" in refused:
-        return "model_not_declared"
     return "request_rejected"
 
 

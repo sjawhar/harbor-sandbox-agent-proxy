@@ -9,7 +9,10 @@
   - A model row holds `call_id`, `call_id_source`, `dialect`, `trial`, `phase`, `ts_request`, `ts_response`, `model`, `status`, and `refused`. It also holds `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `request_bytes`, `response_bytes`, and `recorded_bytes`. An undeclared model or unavailable token count is null.
   - A host-supplied `x-bet-eval-call-id` is used when it is a token of at most 128 letters, digits, `-`, `_`, `.` or `:`. Its source is `header`. Otherwise a new id has source `generated`.
   - A refused tool row holds `call_id`, `call_id_source`, `trial`, `phase`, `kind` (`tool_refused`), `tool`, and `refused`. The tool is null unless a bridged server serves it.
-  - `refused` is null or a closed code: `unauthenticated`, `model_not_declared`, `call_cap`, `recorded_bytes_cap`, `request_too_large`, `request_rejected`, or `tool_outside_agent_phase`. Owned refusal reasons are matched whole, so caller model text cannot select another owned code.
+  - `refused` is null or a closed code: `unauthenticated`, `model_not_declared`, `call_cap`, `recorded_bytes_cap`, `request_too_large`, `request_rejected`, or `tool_outside_agent_phase`.
+    Owned refusal reasons are matched whole, so caller text inside a model-declaration reason cannot select another code.
+    The complete phase and endpoint model-declaration forms map to `model_not_declared`.
+    An unrecognized host-policy reason maps to `request_rejected`, even when it names a declared model.
   - No row holds a request, response, message, or tool arguments. Each protected string value is redacted before serialization.
 - The package now requires pydantic 2.13 or later (before, any pydantic 2): `RelayCall` leaves `caller_model`, `response_headers`, `transport_failure` and `response_id` out of its serialization while each holds its default, with pydantic's `Field(exclude_if=...)`.
 - `max_attempts` (default 4, as before; at most 100) bounds the upstream attempts of one call; 1 gives the caller every answer, a retryable one too. The backoff between attempts stops doubling at its 20 s cap, so no attempt count overflows it.

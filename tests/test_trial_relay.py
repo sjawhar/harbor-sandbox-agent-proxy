@@ -50,6 +50,7 @@ from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
     RequestDialect,
     Route,
+    RouteRefused,
     auth_headers,
     match_declared,
 )
@@ -2535,6 +2536,41 @@ async def test_usage_mode_codes_each_refusal_the_relay_makes(tmp_path: Path) -> 
     assert codes("request-cap") == ["request_too_large"]
     assert codes("recorded-byte-cap") == [None, "recorded_bytes_cap"]
     assert len(sent) == 1
+
+
+async def test_usage_mode_codes_a_host_refusal_as_rejected_whatever_model_it_names(
+    tmp_path: Path,
+) -> None:
+    """A host-policy refusal keeps request_rejected even when its declared model's name
+    contains "declared". No request reaches upstream."""
+    sent: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_message())
+
+    async def policy(call: ModelCall) -> Route:
+        raise RouteRefused(f"custom policy rejects model {call.model!r}")
+
+    relay_instance = TrialRelay(
+        trial=TrialIdentity(name="usage", directory=tmp_path),
+        config=_settings(record="usage", declared_models=["claude-declared"]),
+        route=policy,
+        sink=_Sink(),
+        connection=_CONNECTION,
+    )
+    (result,) = await _answer(
+        relay_instance, upstream, {"model": "claude-declared", "messages": []}
+    )
+
+    assert PROVIDER_ERROR_KEY in result
+    assert sent == []
+    (line,) = _usage_lines(tmp_path)
+    assert (line["model"], line["status"], line["refused"]) == (
+        None,
+        None,
+        "request_rejected",
+    )
 
 
 # Synthetic protected values that a usage line's JSON text escapes: a quote, a trailing
