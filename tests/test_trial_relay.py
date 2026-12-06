@@ -921,25 +921,25 @@ async def test_an_answered_agent_call_that_does_not_convert_refuses_the_verifier
     outcome = await relay_instance.close()
 
     assert replies == answers
+    recorded = [
+        event
+        for event in outcome.events
+        if isinstance(event, inspect_ai.event.ModelEvent)
+    ]
     assert _unconverted_facts(outcome.refusal_reason) == (
         2,
         1,
         "generate_anthropic",
         next(
             model_events.conversion_error_type(event)
-            for event in outcome.events
-            if isinstance(event, inspect_ai.event.ModelEvent)
-            and event.error is not None
+            for event in recorded
+            if event.error is not None
         ),
     )
     assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
     assert outcome.conversation is None
     assert outcome.record_error is None
-    errors = [
-        event.error
-        for event in outcome.events
-        if isinstance(event, inspect_ai.event.ModelEvent)
-    ]
+    errors = [event.error for event in recorded]
     assert errors[0] is None
     assert all(
         error is not None and "Unsupported content block type: tool_reference" in error
@@ -1102,6 +1102,37 @@ async def test_an_answered_call_whose_response_does_not_convert_is_unconverted_i
     }
 
 
+def _responses_answer(
+    response_id: str, item_id: str, text: str
+) -> dict[str, pydantic.JsonValue]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1791234567,
+        "status": "completed",
+        "model": "gpt-test",
+        "output": [
+            {
+                "type": "message",
+                "id": item_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "total_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+
+
 async def test_a_responses_call_ending_with_a_configuration_update_item_is_answered_and_recorded() -> (
     None
 ):
@@ -1119,34 +1150,7 @@ async def test_a_responses_call_ending_with_a_configuration_update_item_is_answe
         },
         update,
     ]
-    answer: dict[str, pydantic.JsonValue] = {
-        "id": "resp_1",
-        "object": "response",
-        "created_at": 1791234567,
-        "status": "completed",
-        "model": "gpt-test",
-        "output": [
-            {
-                "type": "message",
-                "id": "item_1",
-                "status": "completed",
-                "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": "Done.", "annotations": []}
-                ],
-            }
-        ],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-        "usage": {
-            "input_tokens": 3,
-            "output_tokens": 2,
-            "total_tokens": 5,
-            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
+    answer = _responses_answer("resp_1", "item_1", "Done.")
     sent: list[dict[str, pydantic.JsonValue]] = []
 
     def upstream(request: httpx.Request) -> httpx.Response:
@@ -1197,35 +1201,6 @@ async def test_a_responses_call_ending_with_a_configuration_update_item_is_answe
     assert event.call is not None and event.call.request == forwarded
 
 
-def _responses_answer(item_id: str, text: str) -> dict[str, pydantic.JsonValue]:
-    return {
-        "id": f"resp_{item_id}",
-        "object": "response",
-        "created_at": 1791234567,
-        "status": "completed",
-        "model": "gpt-test",
-        "output": [
-            {
-                "type": "message",
-                "id": item_id,
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
-            }
-        ],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-        "usage": {
-            "input_tokens": 3,
-            "output_tokens": 2,
-            "total_tokens": 5,
-            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
-
-
 async def test_an_answered_responses_call_whose_input_holds_an_item_reference_refuses_the_verifier_conversation() -> (
     None
 ):
@@ -1252,8 +1227,8 @@ async def test_an_answered_responses_call_whose_input_holds_an_item_reference_re
         },
     ]
     answers = [
-        _responses_answer("msg_1", "Started."),
-        _responses_answer("msg_2", "Done."),
+        _responses_answer("resp_msg_1", "msg_1", "Started."),
+        _responses_answer("resp_msg_2", "msg_2", "Done."),
     ]
     pending = iter(answers)
     sent: list[dict[str, pydantic.JsonValue]] = []
