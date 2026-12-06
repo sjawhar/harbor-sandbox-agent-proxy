@@ -429,7 +429,8 @@ class TrialRelay:
         ``stop_category``, a Messages answer's ``stop_reason`` and
         ``stop_details.category``; ``transport_failure``; and ``response_id``, the
         upstream's id for its answer, kept when a stream it started ends in an error
-        event or fails to assemble.
+        event, fails to assemble or meets a transport error. A failed stream's counts
+        and stop are the ones it reported before it failed, its output count null.
         With ``usage_detail`` false the line has the record-usage branch's keys; with no
         response header named either, it is that branch's line, value for value and byte
         for byte. A named header is kept in the call's record, so it grows the line's
@@ -618,8 +619,8 @@ def _dialect(call: RelayCall) -> str | None:
 
 def _stop(call: RelayCall) -> dict[str, str | None]:
     """A Messages answer's ``stop_reason`` and ``stop_details.category`` (a stream's from
-    its assembled message), each only as a short token; null where the answer names none
-    and for every other dialect."""
+    its assembled message, or from what it reported before it failed), each only as a
+    short token; null where the answer names none and for every other dialect."""
     reason: object = None
     category: object = None
     if call.dialect == RequestDialect.MESSAGES and isinstance(call.response, dict):

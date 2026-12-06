@@ -10,6 +10,7 @@ import json
 import types
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterator,
     Awaitable,
     Callable,
     Collection,
@@ -17,7 +18,7 @@ from collections.abc import (
     Mapping,
 )
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -2071,6 +2072,311 @@ async def test_usage_detail_keeps_the_upstream_response_id(
     (default_line,) = _usage_lines(tmp_path / "default")
     assert default_line["status"] == status
     assert set(default_line) == _MODEL_ROW_KEYS
+
+
+class _OpensThenFails(httpx.AsyncByteStream):
+    """A response body that sends ``chunks`` and then fails as a transport does."""
+
+    def __init__(self, chunks: list[bytes], error: httpx.HTTPError) -> None:
+        self._chunks: list[bytes] = chunks
+        self._error: httpx.HTTPError = error
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        raise self._error
+
+
+# A stream's first event: the prompt's counts, cache counts among them, and a first
+# output count that is not the message's total.
+_STREAM_START_USAGE = {
+    "input_tokens": 30,
+    "cache_creation_input_tokens": 7,
+    "cache_read_input_tokens": 11,
+    "output_tokens": 1,
+}
+# The answer's text begins.
+_TEXT_BEGUN: list[dict[str, object]] = [
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "Part"},
+    },
+]
+# The counts a failed stream's line writes: those its first event reported, never an
+# output count.
+_REPORTED_LINE_COUNTS = {
+    "input_tokens": 30,
+    "cache_write_tokens": 7,
+    "cache_read_tokens": 11,
+    "output_tokens": None,
+}
+_UNREAD_COUNTS = dict.fromkeys(_COUNT_KEYS)
+
+
+def _counts_of(line: dict[str, Any]) -> dict[str, Any]:
+    return {key: line[key] for key in _COUNT_KEYS}
+
+
+def _stream_start(message_id: str) -> dict[str, object]:
+    return {
+        "type": "message_start",
+        "message": _message(id=message_id, stop_reason=None, usage=_STREAM_START_USAGE),
+    }
+
+
+async def test_usage_detail_keeps_the_deployment_and_id_of_a_stream_a_read_timeout_cut(
+    tmp_path: Path,
+) -> None:
+    """A stream whose headers name another deployment, whose ``message_start`` names its
+    id and whose next read times out is the relay's 504 of a read timeout, and its line
+    keeps that deployment and that id, so a reader that exempts only a missing header
+    still sees the wrong one. The prompt's counts are kept; the output's stays unknown."""
+    served = {**_DEPLOYMENT_HEADERS, "x-litellm-model-id": "deployment-other"}
+    chunks = [_sse([_stream_start("msg_timeout"), *_TEXT_BEGUN]).encode()]
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", **served},
+            stream=_OpensThenFails(chunks, httpx.ReadTimeout("no chunk in time")),
+        )
+
+    relay_instance = _usage_relay(
+        tmp_path,
+        max_attempts=1,
+        recorded_response_headers=[*_NAMED_HEADERS, "retry-after"],
+        usage_detail=True,
+    )
+    (result,) = await _answer(
+        relay_instance,
+        upstream,
+        {"model": "claude-test", "messages": [], "stream": True},
+    )
+
+    assert set(result) == {PROVIDER_ERROR_KEY}
+    (line,) = _usage_lines(tmp_path)
+    assert (line["status"], line["transport_failure"], line["response_id"]) == (
+        504,
+        "read_timeout",
+        "msg_timeout",
+    )
+    assert line["response_headers"] == {
+        "anthropic-organization-id": "organization-1",
+        "x-litellm-model-id": "deployment-other",
+    }
+    assert _counts_of(line) == _REPORTED_LINE_COUNTS
+    assert (line["stop_reason"], line["stop_category"]) == (None, None)
+    assert relay_instance._outcome().counts["failed_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    ("ending", "status", "stop"),
+    [
+        pytest.param(
+            [
+                {
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": "Overloaded"},
+                }
+            ],
+            529,
+            (None, None),
+            id="provider-error",
+        ),
+        pytest.param(
+            [
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": "refusal",
+                        "stop_sequence": None,
+                        "stop_details": _REFUSAL_DETAILS,
+                    },
+                    "usage": {"output_tokens": 25},
+                },
+            ],
+            502,
+            ("refusal", "cyber"),
+            id="refusal-without-message-stop",
+        ),
+    ],
+)
+async def test_usage_detail_keeps_the_counts_a_failed_stream_reported(
+    tmp_path: Path,
+    ending: list[dict[str, object]],
+    status: int,
+    stop: tuple[str | None, str | None],
+) -> None:
+    """A stream that reports its prompt's counts, begins its answer and then fails, in a
+    provider error or before ``message_stop``, is a failed call whose line keeps the
+    counts the stream reported and the stop it named. Its output count, 1 in its first
+    event and 25 in a later one, is no total and stays null, never a zero. Without
+    ``usage_detail`` the line is as before."""
+    events = [_stream_start("msg_failed"), *_TEXT_BEGUN, *ending]
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=_sse(events),
+            headers={"content-type": "text/event-stream", **_DEPLOYMENT_HEADERS},
+        )
+
+    body: dict[str, pydantic.JsonValue] = {
+        "model": "claude-test",
+        "messages": [],
+        "stream": True,
+    }
+    detailed = _usage_relay(
+        tmp_path / "detail",
+        max_attempts=1,
+        recorded_response_headers=_NAMED_HEADERS,
+        usage_detail=True,
+    )
+    default = _usage_relay(tmp_path / "default", max_attempts=1)
+    (result,) = await _answer(detailed, upstream, copy.deepcopy(body))
+    _ = await _answer(default, upstream, copy.deepcopy(body))
+
+    assert set(result) == {PROVIDER_ERROR_KEY}
+    (line,) = _usage_lines(tmp_path / "detail")
+    assert (line["status"], line["transport_failure"], line["response_id"]) == (
+        status,
+        None,
+        "msg_failed",
+    )
+    assert _counts_of(line) == _REPORTED_LINE_COUNTS
+    assert (line["stop_reason"], line["stop_category"]) == stop
+    assert line["response_headers"] == _RECORDED_HEADERS
+    assert detailed._outcome().counts["failed_calls"] == 1
+    assert detailed._answered_agent_calls == 0
+    usage = tmp_path / "detail" / "sandbox-agent-proxy" / "usage.jsonl"
+    assert "free text" not in usage.read_text()
+    (default_line,) = _usage_lines(tmp_path / "default")
+    assert default_line["status"] == status
+    assert set(default_line) == _MODEL_ROW_KEYS
+    assert _counts_of(default_line) == _UNREAD_COUNTS
+
+
+async def test_an_unstreamed_answer_cut_by_a_read_timeout_keeps_its_deployment(
+    tmp_path: Path,
+) -> None:
+    """A call that asked for no stream, whose answer's headers name another deployment
+    and whose body read then times out, is the relay's 504 of a read timeout, and its
+    line keeps that deployment. Nothing of the cut body is read, so its id and every
+    count stay null."""
+    served = {**_DEPLOYMENT_HEADERS, "x-litellm-model-id": "deployment-other"}
+    partial = json.dumps(_message(id="msg_cut_body"))[:40].encode()
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json", **served},
+            stream=_OpensThenFails([partial], httpx.ReadTimeout("no chunk in time")),
+        )
+
+    relay_instance = _usage_relay(
+        tmp_path,
+        max_attempts=1,
+        recorded_response_headers=[*_NAMED_HEADERS, "retry-after"],
+        usage_detail=True,
+    )
+    (result,) = await _answer(
+        relay_instance, upstream, {"model": "claude-test", "messages": []}
+    )
+
+    assert set(result) == {PROVIDER_ERROR_KEY}
+    (line,) = _usage_lines(tmp_path)
+    assert (line["status"], line["transport_failure"], line["response_id"]) == (
+        504,
+        "read_timeout",
+        None,
+    )
+    assert line["response_headers"] == {
+        "anthropic-organization-id": "organization-1",
+        "x-litellm-model-id": "deployment-other",
+    }
+    assert _counts_of(line) == _UNREAD_COUNTS
+    assert (line["stop_reason"], line["stop_category"]) == (None, None)
+    assert relay_instance._outcome().counts["failed_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    ("later_usage", "counts"),
+    [
+        pytest.param(
+            {"output_tokens": 40, "cache_read_input_tokens": 12},
+            {**_REPORTED_LINE_COUNTS, "cache_read_tokens": 12},
+            id="stop-left-out-later",
+        ),
+        pytest.param(
+            {"output_tokens": 40, "input_tokens": None},
+            {**_REPORTED_LINE_COUNTS, "input_tokens": None},
+            id="input-count-cleared-later",
+        ),
+    ],
+)
+async def test_usage_detail_keeps_the_last_stop_and_counts_a_failed_stream_reported(
+    tmp_path: Path,
+    later_usage: dict[str, object],
+    counts: dict[str, object],
+) -> None:
+    """A stream that refuses and then sends a delta that leaves the stop out, before it
+    ends without ``message_stop``, keeps the refusal on its line: a field left out is no
+    word that it changed. A count the later delta gives replaces the earlier one, and one
+    it sends as null is unknown again, never the earlier value; the output count stays
+    null."""
+    events = [
+        _stream_start("msg_refused"),
+        *_TEXT_BEGUN,
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "refusal",
+                "stop_sequence": None,
+                "stop_details": _REFUSAL_DETAILS,
+            },
+            "usage": {"output_tokens": 25},
+        },
+        {"type": "message_delta", "delta": {}, "usage": later_usage},
+    ]
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=_sse(events),
+            headers={"content-type": "text/event-stream", **_DEPLOYMENT_HEADERS},
+        )
+
+    relay_instance = _usage_relay(
+        tmp_path,
+        max_attempts=1,
+        recorded_response_headers=_NAMED_HEADERS,
+        usage_detail=True,
+    )
+    (result,) = await _answer(
+        relay_instance,
+        upstream,
+        {"model": "claude-test", "messages": [], "stream": True},
+    )
+
+    assert set(result) == {PROVIDER_ERROR_KEY}
+    (line,) = _usage_lines(tmp_path)
+    assert (line["status"], line["transport_failure"], line["response_id"]) == (
+        502,
+        None,
+        "msg_refused",
+    )
+    assert (line["stop_reason"], line["stop_category"]) == ("refusal", "cyber")
+    assert _counts_of(line) == counts
+    assert relay_instance._answered_agent_calls == 0
 
 
 async def test_named_headers_without_usage_detail_add_no_key_to_the_line(
