@@ -643,9 +643,9 @@ async def test_an_answered_call_whose_request_holds_an_item_inspect_does_not_con
     response_body: _Json,
     unconverted: str,
 ) -> None:
-    """Inspect's request converters raise ``RuntimeError`` for an item they do not
-    convert. The gateway answered the call, so it is an errored event that keeps both
-    bodies, not a record that fails."""
+    """Inspect's request converters raise an error for an item they do not convert, and
+    its type depends on the converter and the Inspect release. The gateway answered the
+    call, so it is an errored event that keeps both bodies, not a record that fails."""
     event = await _event(
         _call(
             method=method,
@@ -665,7 +665,6 @@ async def test_an_answered_call_whose_request_holds_an_item_inspect_does_not_con
     assert event.call is not None and event.call.error is True
     assert event.call.request == request_body
     assert event.call.response == response_body
-    assert model_events.conversion_error_type(event) == "RuntimeError"
 
 
 async def test_an_errored_event_keeps_only_the_start_of_a_long_conversion_error() -> (
