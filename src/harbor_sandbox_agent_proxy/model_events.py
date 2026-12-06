@@ -29,6 +29,8 @@ import inspect_ai.model
 import inspect_ai.tool
 import pydantic
 
+from ._inspect_compat import BridgePolicyError
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -57,7 +59,7 @@ class ModelCallConversionError(ValueError):
 # What a converter raises on a body it cannot read: pydantic's ValidationError is a
 # ValueError.
 _CONVERSION_ERRORS = (ValueError, TypeError, KeyError)
-_REQUEST_CONVERSION_ERRORS = (*_CONVERSION_ERRORS, RuntimeError)
+_REQUEST_CONVERSION_ERRORS = (*_CONVERSION_ERRORS, RuntimeError, BridgePolicyError)
 
 # How much of a conversion error's text an errored event keeps: its start names what did
 # not convert. Inspect's message for a content part or block it does not convert holds
@@ -121,8 +123,11 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
     # Inspect's request converters raise RuntimeError for an item they do not convert
     # (inspect_ai/agent/_bridge/responses_impl.py, `messages_from_responses_input`;
     # inspect_ai/agent/_bridge/anthropic_api_impl.py, `messages_from_anthropic_input`).
-    # PrerequisiteError (a missing SDK) subclasses Exception, not RuntimeError
-    # (inspect_ai/_util/error.py), so it still propagates.
+    # Inspect 0.3.295's Responses converter raises BridgePolicyError for an
+    # `item_reference` item (responses_impl.py, `_resolve_item_reference`): its public
+    # converter has no bridge output to resolve the reference against. PrerequisiteError
+    # (a missing or too-old SDK) subclasses Exception, not RuntimeError or
+    # BridgePolicyError (inspect_ai/_util/error.py), so it still propagates.
     try:
         request = await _convert_request(call)
     except _REQUEST_CONVERSION_ERRORS as error:

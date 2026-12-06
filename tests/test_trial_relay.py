@@ -925,7 +925,12 @@ async def test_an_answered_agent_call_that_does_not_convert_refuses_the_verifier
         2,
         1,
         "generate_anthropic",
-        "RuntimeError",
+        next(
+            model_events.conversion_error_type(event)
+            for event in outcome.events
+            if isinstance(event, inspect_ai.event.ModelEvent)
+            and event.error is not None
+        ),
     )
     assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
     assert outcome.conversation is None
@@ -1190,6 +1195,119 @@ async def test_a_responses_call_ending_with_a_configuration_update_item_is_answe
         ("user", "Solve the task.")
     ]
     assert event.call is not None and event.call.request == forwarded
+
+
+def _responses_answer(item_id: str, text: str) -> dict[str, pydantic.JsonValue]:
+    return {
+        "id": f"resp_{item_id}",
+        "object": "response",
+        "created_at": 1791234567,
+        "status": "completed",
+        "model": "gpt-test",
+        "output": [
+            {
+                "type": "message",
+                "id": item_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "total_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+
+
+async def test_an_answered_responses_call_whose_input_holds_an_item_reference_refuses_the_verifier_conversation() -> (
+    None
+):
+    """Inspect's public Responses converter rejects an ``item_reference`` item, which
+    names an earlier output item by its id, so the second call is an errored event the
+    conversation selector never sees. The error's type differs between Inspect releases,
+    so the refusal is checked against the type the event names. The agent still gets each
+    answer, and the verifier gets no conversation without the second call."""
+    task: pydantic.JsonValue = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Solve the task."}],
+    }
+    follow_up: pydantic.JsonValue = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Continue."}],
+    }
+    requests: list[dict[str, pydantic.JsonValue]] = [
+        {"model": "gpt-test", "input": [task]},
+        {
+            "model": "gpt-test",
+            "input": [task, {"type": "item_reference", "id": "msg_1"}, follow_up],
+        },
+    ]
+    answers = [
+        _responses_answer("msg_1", "Started."),
+        _responses_answer("msg_2", "Done."),
+    ]
+    pending = iter(answers)
+    sent: list[dict[str, pydantic.JsonValue]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=next(pending))
+
+    relay_instance = _relay(settings=_settings(declared_models=["openai/gpt-test"]))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            client=client,
+        )["generate_responses"]
+        replies = [
+            await generate(body, {"x-api-key": relay_instance.agent_key})
+            for body in requests
+        ]
+    await relay_instance.end_agent_phase()
+    outcome = await relay_instance.close()
+
+    assert replies == answers
+    assert outcome.record_error is None
+    assert outcome.counts == {
+        "agent_calls": 2,
+        "verifier_calls": 0,
+        "failed_calls": 0,
+        "refused_calls": 0,
+        "unconverted_calls": 1,
+    }
+    assert outcome.answered_agent_calls == 1
+    converted, unconverted = [
+        event
+        for event in outcome.events
+        if isinstance(event, inspect_ai.event.ModelEvent)
+    ]
+    assert converted.error is None
+    assert unconverted.error is not None
+    assert "the request cannot be converted" in unconverted.error
+    assert "item_reference" in unconverted.error
+    assert unconverted.output.choices == []
+    assert unconverted.call is not None and unconverted.call.error is True
+    assert unconverted.call.request == sent[1]
+    assert unconverted.call.response == answers[1]
+    assert _unconverted_facts(outcome.refusal_reason) == (
+        1,
+        1,
+        "generate_responses",
+        model_events.conversion_error_type(unconverted),
+    )
+    assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
+    assert outcome.conversation is None
 
 
 async def test_response_crossing_recorded_cap_keeps_a_terminal_receipt(
