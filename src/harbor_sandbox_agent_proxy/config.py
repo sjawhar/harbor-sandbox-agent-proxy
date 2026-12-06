@@ -45,8 +45,7 @@ class RelayConfig(BaseModel):
     # model call's line also gets seven more keys (caller_model, upstream_model,
     # response_headers, stop_reason, stop_category, transport_failure, response_id), and
     # a failed stream's line writes those counts and that stop, its output count null.
-    # False, with no header named above, keeps every record and usage line as the
-    # record-usage branch wrote them.
+    # False, with no header named above, adds none of this to any record or usage line.
     usage_detail: bool = False
     # "full" keeps every call and Inspect event for outcome.json and the verifier's
     # conversation. "usage" keeps neither: each call appends one line of token usage to

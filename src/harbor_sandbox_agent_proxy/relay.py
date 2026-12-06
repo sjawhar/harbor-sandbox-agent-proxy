@@ -351,7 +351,7 @@ class RelayPolicy:
         usage_detail: Whether each call records ``caller_model``,
             ``transport_failure`` and ``response_id``, and a failed Messages stream's
             record keeps what the stream reported beside its error; ``False`` records
-            every call as before they existed.
+            none of them.
     """
 
     caller_key: str
@@ -462,8 +462,8 @@ class RelayCall(pydantic.BaseModel):
     ``response_id`` are recorded only under ``RelayPolicy.usage_detail``, and
     ``caller_model`` only when the host's route sets it. A record leaves each of these
     four out while it holds its default (``exclude_if``), so a call that carries none of
-    them serializes to the same bytes, at the same cost, as before they existed (the
-    recorded-byte cap and a usage line's ``recorded_bytes`` count those bytes).
+    them serializes without their keys, at no extra cost (the recorded-byte cap and a
+    usage line's ``recorded_bytes`` count those bytes).
 
     Under ``usage_detail`` too, a Messages stream that ends in an error event, fails to
     assemble or meets a transport error keeps in ``response``, beside its error body's
@@ -749,8 +749,12 @@ class _Call:
                 headers,
                 self._endpoint,
                 max_attempts=self._policy.max_attempts,
+                detail=self._policy.usage_detail,
             )
             status, resp_body = answer.status, answer.body
+            response_headers = _recorded_response_headers(
+                answer.headers, self._policy.recorded_response_headers
+            )
             await self._emit(
                 status,
                 resp_body,
@@ -758,12 +762,8 @@ class _Call:
                 headers=recorded_headers,
                 stripped=stripped,
                 reservation_bytes=reservation_bytes,
-                response_headers=_recorded_response_headers(
-                    answer.headers, self._policy.recorded_response_headers
-                ),
-                transport_failure=answer.transport_failure,
-                response_id=answer.response_id or _answered_id(status, resp_body),
-                reported=answer.reported,
+                response_headers=response_headers,
+                answer=answer,
             )
             recorded = True
             if 200 <= status < 300:
@@ -776,9 +776,9 @@ class _Call:
                 )
                 return {PROVIDER_ERROR_KEY: payload}
             message = _upstream_message(method, status, resp_body)
-            if answer.retry_after is not None and _names_header(
-                self._policy.recorded_response_headers, "retry-after"
-            ):
+            # `retry_after` is read from the answer's own headers, so the policy names
+            # `retry-after` exactly when the recorded headers hold it.
+            if answer.retry_after is not None and "retry-after" in response_headers:
                 message += f" (retry-after: {json.dumps(answer.retry_after)})"
             payload = _error_payload(status, message, resp_body)
             return {PROVIDER_ERROR_KEY: payload}
@@ -820,15 +820,18 @@ class _Call:
         refused: str | None = None,
         reservation_bytes: int | None = None,
         response_headers: dict[str, str] | None = None,
-        transport_failure: TransportFailure | None = None,
-        response_id: str | None = None,
-        reported: Mapping[str, pydantic.JsonValue] | None = None,
+        answer: _Answer | None = None,
     ) -> None:
         detail = self._policy.usage_detail
-        if detail and reported and isinstance(response, dict):
-            # A failed stream's record keeps, beside its error, what the stream had
-            # reported (``_failed_stream_report``); the caller's error stays as it was.
-            response = {**response, **reported}
+        transport_failure: TransportFailure | None = None
+        response_id: str | None = None
+        if detail and answer is not None:
+            transport_failure = answer.transport_failure
+            response_id = answer.response_id or _answered_id(answer.status, answer.body)
+            if answer.reported and isinstance(response, dict):
+                # A failed stream's record keeps, beside its error, what the stream had
+                # reported (``_failed_stream_report``); the caller's error stays as it was.
+                response = {**response, **answer.reported}
         call = RelayCall(
             phase=self._phase,
             ts_request=self._ts_request,
@@ -847,8 +850,8 @@ class _Call:
             refused=refused,
             caller_model=self._caller_model if detail else None,
             response_headers=response_headers or {},
-            transport_failure=transport_failure if detail else None,
-            response_id=response_id if detail else None,
+            transport_failure=transport_failure,
+            response_id=response_id,
         )
         await self._forwarder.record(call)
         actual_bytes = len(call.model_dump_json().encode("utf-8"))
@@ -912,10 +915,11 @@ class _Call:
 class _Answer:
     """The final answer to one forwarded call: the upstream's, or the relay's own 502/504
     for a transport failure, with that failure's class and, when the error came after
-    the response opened, that response's ``headers``. ``response_id`` is the id a
-    Messages stream's ``message_start`` named, and ``reported`` what the stream reported
-    about its message before it failed (``_failed_stream_report``): each is kept when
-    the stream ends in an error event, fails to assemble, or meets a transport error."""
+    the response opened, that response's ``headers``. When the call records its detail
+    (``RelayPolicy.usage_detail``), ``response_id`` is the id a Messages stream's
+    ``message_start`` named, and ``reported`` what the stream reported about its message
+    before it failed (``_failed_stream_report``): each is kept when the stream ends in
+    an error event, fails to assemble, or meets a transport error."""
 
     status: int
     body: pydantic.JsonValue
@@ -935,6 +939,7 @@ async def _send_with_retries(
     endpoint: _Endpoint,
     *,
     max_attempts: int,
+    detail: bool,
 ) -> _Answer:
     """POST ``body`` in at most ``max_attempts`` attempts; return the final answer.
 
@@ -953,7 +958,8 @@ async def _send_with_retries(
     failure's class (``TransportFailure``). A transport error after the response opened
     comes back from ``_send_stream`` or ``_send_unstreamed`` as that same 502 or 504,
     carrying no ``retry-after``, so it is retried and waited for as one before the
-    response opened.
+    response opened. ``detail`` (``RelayPolicy.usage_detail``) says whether a streamed
+    answer names the stream's ``message_start`` id and what a failed stream reported.
     """
     streaming = endpoint.provider is _Provider.GOOGLE or body.get("stream") is True
     last_transport: _Answer | None = None
@@ -961,7 +967,13 @@ async def _send_with_retries(
         try:
             if streaming:
                 answer = await _send_stream(
-                    method, client, url, body, headers, endpoint.assemble_stream
+                    method,
+                    client,
+                    url,
+                    body,
+                    headers,
+                    endpoint.assemble_stream,
+                    detail=detail,
                 )
             else:
                 answer = await _send_unstreamed(method, client, url, body, headers)
@@ -1040,10 +1052,12 @@ async def _send_stream(
     body: dict[str, pydantic.JsonValue],
     headers: dict[str, str],
     assemble: _StreamAssembler,
+    *,
+    detail: bool,
 ) -> _Answer:
     """POST ``body`` as a stream; return one attempt's answer: its status, its assembled
-    or error body, its response headers, its ``retry-after``, the id its
-    ``message_start`` named and, when it fails, what it had reported.
+    or error body, its response headers, its ``retry-after`` and, under ``detail``, the
+    id its ``message_start`` named and, when it fails, what it had reported.
 
     A non-2xx initial response is read and returned exactly as the unstreamed path
     would (``_read_answer``), and so is a 2xx response whose ``content-type`` is not
@@ -1055,9 +1069,10 @@ async def _send_stream(
     headers never had one). A transport error before the response opens raises out of
     this function; one after it opened becomes the relay's 502 or 504
     (``_transport_answer``) with the response's headers and no ``retry-after``. The
-    events are kept as they arrive, so a stream that ends in an error event, fails to
-    assemble or meets a transport error after its ``message_start`` still names the
-    upstream's id for the answer and what it reported (``_failed_stream_report``).
+    events are kept as they arrive, so under ``detail`` a stream that ends in an error
+    event, fails to assemble or meets a transport error after its ``message_start``
+    still names the upstream's id for the answer and what it reported
+    (``_failed_stream_report``).
     """
     async with client.stream("POST", url, json=body, headers=headers) as response:
         content_type = response.headers.get("content-type", "")
@@ -1076,21 +1091,21 @@ async def _send_stream(
                 exc.status,
                 exc.body,
                 response.headers,
-                response_id=_message_start_id(events),
-                reported=_failed_stream_report(events),
+                response_id=_message_start_id(events) if detail else None,
+                reported=_failed_stream_report(events) if detail else {},
             )
         except httpx.HTTPError as exc:
             return dataclasses.replace(
                 _transport_answer(method, exc),
                 headers=response.headers,
-                response_id=_message_start_id(events),
-                reported=_failed_stream_report(events),
+                response_id=_message_start_id(events) if detail else None,
+                reported=_failed_stream_report(events) if detail else {},
             )
         return _Answer(
             response.status_code,
             assembled,
             response.headers,
-            response_id=_message_start_id(events),
+            response_id=_message_start_id(events) if detail else None,
         )
 
 
@@ -2194,11 +2209,6 @@ def _recorded_response_headers(
         for name in sorted({name.lower() for name in names})
         if name in headers
     }
-
-
-def _names_header(names: frozenset[str], header: str) -> bool:
-    """Whether ``names`` names the lowercase ``header``, compared case-insensitively."""
-    return any(name.lower() == header for name in names)
 
 
 def _upstream_message(method: str, status: int | None, body: pydantic.JsonValue) -> str:

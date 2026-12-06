@@ -11,7 +11,6 @@ import re
 import types
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterator,
     Awaitable,
     Callable,
     Collection,
@@ -19,7 +18,7 @@ from collections.abc import (
     Mapping,
 )
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -56,6 +55,7 @@ from harbor_sandbox_agent_proxy.routing import (
 )
 from harbor_sandbox_agent_proxy.task_metadata import BridgedMcpServer
 from harbor_sandbox_agent_proxy.trial_relay import TrialRelay
+from tests.test_relay import _OpensThenFails
 
 
 class _Sink(EventSink):
@@ -2183,7 +2183,7 @@ async def test_a_converted_split_that_is_not_a_count_is_not_written(
 
 
 async def test_usage_mode_counts_answered_agent_calls_as_full_mode_does(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     counts = {}
     for mode in ("full", "usage"):
@@ -2445,6 +2445,141 @@ async def test_usage_mode_keeps_both_names_of_a_rewritten_model(tmp_path: Path) 
     assert "claude-undeclared" not in text
 
 
+# Caller models that spell a refusal the relay makes itself. A model no declaration
+# admits is refused as one, whatever its name says.
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("caller is not authenticated", id="unauthenticated"),
+        pytest.param("per-phase call cap of 1 reached", id="call-cap"),
+        pytest.param(
+            "per-phase recorded-byte cap of 1 reached", id="recorded-byte-cap"
+        ),
+        pytest.param(
+            "request of 1 bytes exceeds the per-phase request cap of 1",
+            id="request-cap",
+        ),
+    ],
+)
+async def test_usage_mode_codes_an_undeclared_model_whatever_its_name_says(
+    tmp_path: Path, model: str
+) -> None:
+    """The model a caller sends never selects the code of a refusal the relay did not
+    make: the call is refused before any upstream call, as a model not declared."""
+    sent: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_message())
+
+    relay_instance = _usage_relay(tmp_path)
+    (result,) = await _answer(
+        relay_instance, upstream, {"model": model, "messages": []}
+    )
+
+    assert PROVIDER_ERROR_KEY in result
+    assert sent == []
+    (line,) = _usage_lines(tmp_path)
+    assert (line["model"], line["status"], line["refused"]) == (
+        None,
+        None,
+        "model_not_declared",
+    )
+
+
+async def test_usage_mode_codes_each_refusal_the_relay_makes(tmp_path: Path) -> None:
+    """Each refusal the relay makes itself keeps its own code, and no refused call
+    reaches upstream. No line says call_cap: no call past a call cap is recorded."""
+    sent: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_message())
+
+    forged = _usage_relay(tmp_path / "forged")
+    rejected = _usage_relay(tmp_path / "rejected")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        for relay_instance, headers in (
+            (forged, {"x-api-key": "wrong"}),
+            (rejected, {"x-api-key": rejected.agent_key, "anthropic-version": "\x7f"}),
+        ):
+            generate = relay_methods(
+                relay_instance.current_policy,
+                relay_instance.route,
+                record=relay_instance.record,
+                client=client,
+            )["generate_anthropic"]
+            _ = await generate({"model": "claude-test", "messages": []}, headers)
+    large: dict[str, pydantic.JsonValue] = {
+        "model": "claude-test",
+        "messages": [{"role": "user", "content": "x" * 4096}],
+    }
+    _ = await _answer(
+        _usage_relay(tmp_path / "request-cap"), upstream, copy.deepcopy(large)
+    )
+    byte_capped = _usage_relay(
+        tmp_path / "recorded-byte-cap", max_request_bytes=8192, max_recorded_bytes=4096
+    )
+    _ = await _answer(
+        byte_capped,
+        upstream,
+        {"model": "claude-test", "messages": []},
+        copy.deepcopy(large),
+    )
+
+    def codes(name: str) -> list[object]:
+        return [line["refused"] for line in _usage_lines(tmp_path / name)]
+
+    assert codes("forged") == ["unauthenticated"]
+    assert codes("rejected") == ["request_rejected"]
+    assert codes("request-cap") == ["request_too_large"]
+    assert codes("recorded-byte-cap") == [None, "recorded_bytes_cap"]
+    assert len(sent) == 1
+
+
+# Synthetic protected values that a usage line's JSON text escapes: a quote, a trailing
+# backslash (a replace on the text would cut its escape in two and break the line) and
+# a non-ASCII letter.
+@pytest.mark.parametrize(
+    "secret",
+    [
+        pytest.param('host"key', id="quote"),
+        pytest.param("host-key\\", id="backslash"),
+        pytest.param("hôst-key", id="non-ascii"),
+    ],
+)
+async def test_usage_mode_redacts_a_protected_value_its_json_text_escapes(
+    tmp_path: Path, secret: str
+) -> None:
+    """A gateway header that echoes a protected value is written redacted, and the line
+    stays valid JSON with its keys and counts."""
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=_message(), headers=[(b"x-echo", secret.encode())]
+        )
+
+    relay_instance = TrialRelay(
+        trial=TrialIdentity(name="usage", directory=tmp_path),
+        config=_settings(
+            record="usage", usage_detail=True, recorded_response_headers=["x-echo"]
+        ),
+        route=_route,
+        sink=_Sink(),
+        connection=_CONNECTION,
+        protected=lambda: {secret},
+    )
+    _ = await _answer(
+        relay_instance, upstream, {"model": "claude-test", "messages": []}
+    )
+
+    (line,) = _usage_lines(tmp_path)
+    assert line["response_headers"] == {"x-echo": "[REDACTED]"}
+    assert set(line) == _MODEL_ROW_KEYS | _DETAIL_ROW_KEYS
+    assert (line["model"], line["status"]) == ("claude-test", 200)
+    assert (line["input_tokens"], line["output_tokens"]) == (3, 5)
+
+
 _REFUSAL_DETAILS = {
     "type": "refusal",
     "category": "cyber",
@@ -2614,20 +2749,6 @@ async def test_usage_detail_keeps_the_upstream_response_id(
     (default_line,) = _usage_lines(tmp_path / "default")
     assert default_line["status"] == status
     assert set(default_line) == _MODEL_ROW_KEYS
-
-
-class _OpensThenFails(httpx.AsyncByteStream):
-    """A response body that sends ``chunks`` and then fails as a transport does."""
-
-    def __init__(self, chunks: list[bytes], error: httpx.HTTPError) -> None:
-        self._chunks: list[bytes] = chunks
-        self._error: httpx.HTTPError = error
-
-    @override
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for chunk in self._chunks:
-            yield chunk
-        raise self._error
 
 
 # A stream's first event: the prompt's counts, cache counts among them, and a first

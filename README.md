@@ -17,7 +17,9 @@ on a particular host.
 The package supports `inspect-ai>=0.3.278`. It centralizes every private Inspect
 import in `_inspect_compat.py`; a moved private name raises an import error that names
 the incompatible symbol. It is tested with Inspect AI 0.3.278, 0.3.285 and 0.3.295,
-and with Harbor 0.23.0 and 0.24.0.
+and with Harbor 0.23.0 and 0.24.0. It requires pydantic 2.13 or later: `RelayCall`
+leaves each detail field out of its serialization while the field holds its default,
+with pydantic's `Field(exclude_if=...)`.
 
 ## Status
 
@@ -58,6 +60,34 @@ default host, or name a subclass that overrides the host seam:
   }
 }
 ```
+
+`record` chooses what the relay keeps. With `"full"` (the default), it retains recorded
+call payloads and Inspect events for the outcome and the verifier's conversation. With `"usage"` it
+keeps neither: the outcome's `calls` and `events` stay empty, so outcome.json holds no
+request or response, and the verifier's conversation is refused. The event sink still
+receives each model event as it happens. Each model call the relay records, and each
+bridged tool call refused outside the agent's turn, appends one line of usage metadata
+to `sandbox-agent-proxy/usage.jsonl`:
+
+* A model call's line holds `call_id` and `call_id_source` (`header` when the call's
+  `x-bet-eval-call-id` upstream header, which a host's route can set, is a token of at
+  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`), `dialect`,
+  `trial`, `phase`, `ts_request`, `ts_response`, `model` (null unless a declaration
+  names it), `status`, `refused`, the four token counts `input_tokens`,
+  `output_tokens`, `cache_write_tokens` and `cache_read_tokens`, and `request_bytes`,
+  `response_bytes` and `recorded_bytes`. A count the provider did not report as a
+  non-negative integer is null, and so is every count of a call with no usable usage.
+* A refused tool call's line holds `call_id`, `call_id_source`, `trial`, `phase`,
+  `kind` (`tool_refused`), `tool` (null unless a bridged server serves it) and
+  `refused`.
+* `refused` is null or one of the closed codes `unauthenticated`,
+  `model_not_declared`, `call_cap`, `recorded_bytes_cap`, `request_too_large`,
+  `request_rejected` and `tool_outside_agent_phase`. A refusal the relay makes itself
+  is matched on its whole reason, so the model a caller names never selects another
+  code.
+
+No line holds a request, a response, a message or a tool's arguments. Every string value
+has each protected value replaced with `[REDACTED]` before the line is written.
 
 The relay retries a transient upstream failure until a call has made `max_attempts`
 attempts (4 by default, at most 100; 1 gives the agent every answer, a retryable one

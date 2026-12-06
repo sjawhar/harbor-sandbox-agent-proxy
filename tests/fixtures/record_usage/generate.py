@@ -14,7 +14,9 @@ Run it from the repository root, with a copy of 28c74cff's ``src`` first on the 
     git worktree add /path/to/record-usage 28c74cff
     PYTHONPATH=/path/to/record-usage/src uv run python tests/fixtures/record_usage/generate.py
 
-It refuses to run on any other package source than that branch's.
+It refuses to run on a package source whose ``RelayCall`` has ``transport_failure``, a
+field added after that branch. That is its only check: it does not tell 28c74cff's
+source from an older one.
 """
 
 from __future__ import annotations

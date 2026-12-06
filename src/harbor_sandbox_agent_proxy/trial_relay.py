@@ -13,6 +13,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Collection, Sequence
 from typing import Awaitable
@@ -33,7 +34,7 @@ from . import model_events
 from .config import RelayConfig
 from .connection import AgentConnection, served_connection_env
 from .conversation import BridgeConversationSelector
-from .outcome import EventSink, RelayOutcome, TrialIdentity
+from .outcome import EventSink, RelayOutcome, TrialIdentity, redact
 from .proxy import sandbox_model_proxy
 from .relay import (
     GATEWAY_TIMEOUT,
@@ -409,14 +410,13 @@ class TrialRelay:
         await self.sink.record(event)
 
     def _append_usage_line(self, line: dict[str, object]) -> None:
-        redacted = json.dumps(line, sort_keys=True)
-        for secret in self.protected_values():
-            if secret:
-                redacted = redacted.replace(secret, "[REDACTED]")
+        # Every string value is redacted before the line is serialized, so a protected
+        # value the JSON text escapes is redacted too and the line stays valid JSON.
+        text = json.dumps(redact(line, self.protected_values()), sort_keys=True)
         destination = self.trial.directory / "sandbox-agent-proxy" / "usage.jsonl"
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("a", encoding="utf-8") as handle:
-            handle.write(redacted + "\n")
+            handle.write(text + "\n")
 
     def _declared_or_none(self, model: str | None, provider: str) -> str | None:
         """``model`` when a declaration names it, bare or under ``provider``; else None."""
@@ -438,6 +438,27 @@ class TrialRelay:
             "response_id": _token(call.response_id, limit=128),
         }
 
+    def _count_call(self, call: RelayCall) -> None:
+        """Count ``call`` in its phase, and keep each ``anthropic-beta`` value its
+        confinement dropped."""
+        self._counts[f"{call.phase}_calls"] += 1
+        self._dropped_betas.update(
+            stripped.removeprefix("anthropic-beta:")
+            for stripped in call.stripped
+            if stripped.startswith("anthropic-beta:")
+        )
+
+    def _count_failure(self, event: inspect_ai.event.ModelEvent) -> str | None:
+        """Count ``event``'s call in ``unconverted_calls`` when the caller got an answer
+        whose request or response did not convert, else in ``failed_calls`` when the
+        event errored; return that conversion error's type name, else None."""
+        error_type = model_events.conversion_error_type(event)
+        if error_type is not None:
+            self._counts["unconverted_calls"] += 1
+        elif event.error is not None:
+            self._counts["failed_calls"] += 1
+        return error_type
+
     async def _record_usage(self, call: RelayCall) -> None:
         """Count one call, pass its model event to the sink live, and append its token
         usage to usage.jsonl; keep no call or event in memory.
@@ -458,28 +479,18 @@ class TrialRelay:
         upstream's id for its answer, kept when a stream it started ends in an error
         event, fails to assemble or meets a transport error. A failed stream's counts
         and stop are the ones it reported before it failed, its output count null.
-        With ``usage_detail`` false the line has the record-usage branch's keys; with no
-        response header named either, it is that branch's line, value for value and byte
-        for byte. A named header is kept in the call's record, so it grows the line's
+        With ``usage_detail`` false the line has only its base keys. A response header
+        the config names is kept in the call's record either way, so it grows the line's
         ``recorded_bytes``.
         """
-        self._counts[f"{call.phase}_calls"] += 1
-        self._dropped_betas.update(
-            stripped.removeprefix("anthropic-beta:")
-            for stripped in call.stripped
-            if stripped.startswith("anthropic-beta:")
-        )
+        self._count_call(call)
         try:
             event = await model_events.model_event_from_call(call)
             usage = None
             if event is None:
                 self._counts["refused_calls"] += 1
             else:
-                error_type = model_events.conversion_error_type(event)
-                if error_type is not None:
-                    self._counts["unconverted_calls"] += 1
-                elif event.error is not None:
-                    self._counts["failed_calls"] += 1
+                error_type = self._count_failure(event)
                 if (
                     self.phase == "agent"
                     and call.phase == "agent"
@@ -487,7 +498,7 @@ class TrialRelay:
                     and error_type is None
                 ):
                     self._answered_agent_calls += 1
-                usage = None if event.output is None else event.output.usage
+                usage = event.output.usage
                 if usage is None and event.error is not None:
                     usage = await _error_usage(call)
                 await self.sink.record(event)
@@ -527,12 +538,7 @@ class TrialRelay:
         # while this one's events are converted.
         index = len(self.calls)
         self.calls.append(call)
-        self._counts[f"{call.phase}_calls"] += 1
-        self._dropped_betas.update(
-            stripped.removeprefix("anthropic-beta:")
-            for stripped in call.stripped
-            if stripped.startswith("anthropic-beta:")
-        )
+        self._count_call(call)
         try:
             event = await model_events.model_event_from_call(call)
             if event is None:
@@ -542,11 +548,7 @@ class TrialRelay:
             # too (`model_events.answered_body`); the conversion names the error type of
             # such a call whose request or response did not convert.
             answered = model_events.answered_body(call) is not None
-            error_type = model_events.conversion_error_type(event)
-            if error_type is not None:
-                self._counts["unconverted_calls"] += 1
-            elif event.error is not None:
-                self._counts["failed_calls"] += 1
+            error_type = self._count_failure(event)
             if self.phase == "agent" and call.phase == "agent" and answered:
                 if error_type is not None:
                     # The selector never sees this call, so `end_agent_phase` refuses
@@ -647,11 +649,7 @@ _CALL_ID_HEADER = "x-bet-eval-call-id"
 def _call_id(call: RelayCall) -> dict[str, str]:
     """The host's own call id when the call carried one (a bounded token), else a fresh id."""
     for key, value in call.headers.items():
-        if (
-            key.lower() == _CALL_ID_HEADER
-            and 0 < len(value) <= 128
-            and all(c.isalnum() or c in "-_.:" for c in value)
-        ):
+        if key.lower() == _CALL_ID_HEADER and _token(value, limit=128) is not None:
             return {"call_id": value, "call_id_source": "header"}
     return {"call_id": uuid4().hex, "call_id_source": "generated"}
 
@@ -933,11 +931,7 @@ async def _error_usage(call: RelayCall) -> inspect_ai.model.ModelUsage | None:
             usage[name] = {**default, **(given if isinstance(given, dict) else {})}
         else:
             usage.setdefault(name, default)
-    try:
-        output = await model_events._convert_response(call, {**body, source.key: usage})  # pyright: ignore[reportPrivateUsage]
-    except (ValueError, TypeError, KeyError):
-        return None
-    return output.usage
+    return await model_events.response_usage(call, {**body, source.key: usage})
 
 
 def _reported_counts(
@@ -969,17 +963,27 @@ def _reported_counts(
     return counts
 
 
+# The refusals the relay makes itself (``relay._Call``), each matched whole after the
+# "<method>: " that starts every refusal, so a caller's model that a model refusal
+# repeats never selects one of their codes.
+_OWN_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"caller is not authenticated"), "unauthenticated"),
+    (re.compile(r"per-phase call cap of \d+ reached"), "call_cap"),
+    (re.compile(r"per-phase recorded-byte cap of \d+ reached"), "recorded_bytes_cap"),
+    (
+        re.compile(r"request of \d+ bytes exceeds the per-phase request cap of \d+"),
+        "request_too_large",
+    ),
+)
+
+
 def _refusal_code(refused: str | None) -> str | None:
     if refused is None:
         return None
-    if "caller is not authenticated" in refused:
-        return "unauthenticated"
-    if "call cap of" in refused:
-        return "call_cap"
-    if "recorded-byte cap of" in refused:
-        return "recorded_bytes_cap"
-    if "per-phase request cap" in refused:
-        return "request_too_large"
+    reason = refused.partition(": ")[2]
+    for pattern, code in _OWN_REFUSALS:
+        if pattern.fullmatch(reason):
+            return code
     if "model" in refused and "declared" in refused:
         return "model_not_declared"
     return "request_rejected"

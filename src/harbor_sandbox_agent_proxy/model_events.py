@@ -16,6 +16,7 @@ names the type of the converter's error (``conversion_error_type``). Only a refu
 
 ``tool_events_between`` gives the ``ToolEvent`` for each tool call one model call
 proposed that the next call's request answers, the event Inspect records a tool call with.
+``response_usage`` reads a response's usage with the same converter an event uses.
 """
 
 from __future__ import annotations
@@ -196,6 +197,20 @@ def conversion_error_type(event: inspect_ai.event.ModelEvent) -> str | None:
         return None
     found = facts.get(_CONVERSION_ERROR_TYPE_KEY)
     return found if isinstance(found, str) else None
+
+
+async def response_usage(
+    call: RelayCall, answer: dict[str, pydantic.JsonValue]
+) -> inspect_ai.model.ModelUsage | None:
+    """The usage Inspect's converter reads from ``answer`` as ``call``'s response, or
+    None when ``answer`` does not convert. Only the errors a converter raises for a body
+    it cannot read (``_CONVERSION_ERRORS``) mean no usage; any other, an SDK's
+    ``PrerequisiteError`` among them, propagates."""
+    try:
+        output = await _convert_response(call, answer)
+    except _CONVERSION_ERRORS:
+        return None
+    return output.usage
 
 
 def tool_events_between(
