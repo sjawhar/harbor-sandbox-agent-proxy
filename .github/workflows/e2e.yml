@@ -10,7 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harbor: ["0.23.0", "0.24.0"]
+        harbor: ["0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0"]
+    env:
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -21,4 +23,6 @@ jobs:
         run: |
           uv sync --all-extras --group dev
           uv pip install "harbor==${{ matrix.harbor }}"
+      - name: Show installed versions
+        run: uv pip show inspect-ai harbor
       - run: uv run pytest tests/e2e --e2e -m e2e -n 2 --durations=0

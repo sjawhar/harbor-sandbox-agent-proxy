@@ -353,8 +353,13 @@ class RelayEnvironment(BaseEnvironment):
         relay: object,
         **kwargs: Any,
     ) -> None:
-        if "mounts" in kwargs and not binds_trial_agent_dir(
-            trial_paths, kwargs["mounts"]
+        # Harbor 0.23 and 0.24 pass the mounts a trial makes as ``mounts``; 0.25 and
+        # later pass them as ``auto_mounts``, beside the job's own ``mounts``.
+        harbor_mounts = [
+            kwargs[name] for name in ("mounts", "auto_mounts") if name in kwargs
+        ]
+        if harbor_mounts and not any(
+            binds_trial_agent_dir(trial_paths, mounts) for mounts in harbor_mounts
         ):
             raise SeparateVerifierEnvironmentError(SEPARATE_VERIFIER_UNSUPPORTED)
         self.config = RelayConfig.model_validate(relay)

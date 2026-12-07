@@ -31,6 +31,12 @@
 - With Inspect AI 0.3.295, a Responses request that holds an `item_reference` item is now recorded as an errored event. This is the same as with 0.3.278 and 0.3.285. Inspect 0.3.295 raises `BridgePolicyError` for that item instead of `RuntimeError`. The record did not catch `BridgePolicyError`, so the record failed. The handler then raised instead of returning the gateway's answer. Now the agent gets the answer, `conversion_error_type` names the type that Inspect raised, and the call counts in `unconverted_calls`.
 - With `record` set to `usage`, an answered call whose request or response does not convert counts in `unconverted_calls`, not in `failed_calls`, as in full mode, and its usage line keeps the token counts its answer reported.
 - The package is tested with Inspect AI 0.3.278, 0.3.285 and 0.3.295.
+- The `harbor` extra now allows Harbor 0.23.0 through 0.28.x (`harbor>=0.23.0,<0.29`; before, `<0.25`). Harbor 0.25 replaced `harbor.agents.model_connection` with `harbor.agents.agent_auth_resolution`, which names each variable list `*_candidate_names`, holds an agent's own names in its spec's `agent_provider_access`, and files Google under `gemini`. The new `_harbor_compat.py` reads both shapes; with Harbor 0.25 and later, the package's import failed before.
+- With Harbor 0.25 and later, the sandbox also receives each variable those releases add to an agent's or provider's declaration, pointed at the relay: an Anthropic agent gets `ANTHROPIC_API_BASE`, Codex gets `CODEX_API_KEY`, a Google agent gets `GEMINI_API_BASE`, and the verifier gets `ANTHROPIC_API_BASE`, `GEMINI_API_BASE` and, from Harbor 0.27, `GOOGLE_GEMINI_BASE_URL`.
+- The default route also reads `ANTHROPIC_API_BASE` for Anthropic and `GEMINI_API_BASE` and `GOOGLE_GEMINI_BASE_URL` for Google, after `ANTHROPIC_BASE_URL` and `GOOGLE_BASE_URL`, in Harbor's order. Harbor's provider table lists the first two from 0.25 and `GOOGLE_GEMINI_BASE_URL` from 0.27.
+- With Harbor 0.25 and later, `RelayEnvironment` finds the trial agent directory among the `auto_mounts` Harbor passes, so it builds the trial's own environment and still refuses a separate verifier environment, whose mounts bind only the verifier directory.
+- The e2e Messages agent declares only its default provider, `anthropic`; its connection variables are the same.
+- CI runs the `unit` and `docker` jobs with Harbor 0.23.0, 0.24.0, 0.25.0, 0.26.0, 0.27.0 and 0.28.0.
 
 ## 0.1.2
 

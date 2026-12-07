@@ -6,11 +6,8 @@ import dataclasses
 from typing import Final
 
 from harbor.agents.base import BaseAgent
-from harbor.agents.model_connection import (
-    PROVIDERS,
-    ModelConnectionSpec,
-    resolve_model_connection,
-)
+
+from ._harbor_compat import agent_variables, provider_variables, resolved_provider
 
 PROXY_BASE_PATHS: Final = {
     "anthropic": "",
@@ -44,20 +41,21 @@ def agent_connection(
     spec = agent_class.MODEL_CONNECTION
     if spec is None:
         raise ValueError(f"{agent_class.__name__} declares no model connection")
-    provider = _resolved_provider(spec, model_name)
+    provider = resolved_provider(spec, model_name)
     if provider not in PROXY_BASE_PATHS:
         raise ValueError(
             f"the relay serves anthropic, google and openai providers, not {provider!r}"
         )
-    provider_access = PROVIDERS.get(provider)
-    if provider_access is None:
+    provider_names = provider_variables(provider)
+    if provider_names is None:
         raise ValueError(
             f"the relay serves anthropic, google and openai providers, not {provider!r}"
         )
+    agent_names = agent_variables(spec)
     return AgentConnection(
         provider,
-        _names(spec.api_key_envs, provider_access.api_key_envs),
-        _names(spec.base_url_envs, provider_access.base_url_envs),
+        _names(agent_names.api_key_envs, provider_names.api_key_envs),
+        _names(agent_names.base_url_envs, provider_names.base_url_envs),
     )
 
 
@@ -65,18 +63,15 @@ def served_connection_env(*, key: str, port: int) -> dict[str, str]:
     """Point every public-provider verifier variable at the sandbox relay."""
     environment: dict[str, str] = {}
     for provider in ("anthropic", "google", "openai"):
-        access = PROVIDERS[provider]
+        names = provider_variables(provider)
+        if names is None:
+            raise RuntimeError(f"Harbor's provider table has no {provider!r} entry")
         environment.update(
             AgentConnection(
-                provider, access.api_key_envs, access.base_url_envs
+                provider, names.api_key_envs, names.base_url_envs
             ).proxy_env(key=key, port=port)
         )
     return environment
-
-
-def _resolved_provider(spec: ModelConnectionSpec, model_name: str | None) -> str | None:
-    connection = resolve_model_connection(model_name, spec, lambda *_names: None)
-    return connection.provider
 
 
 def _names(

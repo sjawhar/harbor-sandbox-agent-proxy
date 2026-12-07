@@ -923,7 +923,7 @@ requires-dist = [
     { name = "anthropic", marker = "extra == 'providers'", specifier = ">=2.0.0" },
     { name = "anyio" },
     { name = "google-genai", marker = "extra == 'providers'", specifier = ">=3.3.0" },
-    { name = "harbor", marker = "extra == 'harbor'", specifier = ">=0.23.0,<0.25" },
+    { name = "harbor", marker = "extra == 'harbor'", specifier = ">=0.23.0,<0.29" },
     { name = "httpx" },
     { name = "inspect-ai", specifier = ">=0.3.278" },
     { name = "mcp", marker = "extra == 'harbor'", specifier = ">=1.23.0" },

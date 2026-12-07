@@ -16,10 +16,12 @@ on a particular host.
 
 The package supports `inspect-ai>=0.3.278`. It centralizes every private Inspect
 import in `_inspect_compat.py`; a moved private name raises an import error that names
-the incompatible symbol. It is tested with Inspect AI 0.3.278, 0.3.285 and 0.3.295,
-and with Harbor 0.23.0 and 0.24.0. It requires pydantic 2.13 or later: `RelayCall`
-leaves each detail field out of its serialization while the field holds its default,
-with pydantic's `Field(exclude_if=...)`.
+the incompatible symbol. It supports `harbor>=0.23.0,<0.29`. Harbor 0.25 moved and
+reshaped its model-connection declarations; `_harbor_compat.py` reads both shapes, so
+the rest of the package sees one. It is tested with Inspect AI 0.3.278, 0.3.285 and
+0.3.295, and with Harbor 0.23.0, 0.24.0, 0.25.0, 0.26.0, 0.27.0 and 0.28.0. It requires
+pydantic 2.13 or later: `RelayCall` leaves each detail field out of its serialization
+while the field holds its default, with pydantic's `Field(exclude_if=...)`.
 
 ## Status
 
@@ -117,13 +119,14 @@ these set, they change no record and no usage line.
   model, reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or the first available Google
   key (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_GENERATIVE_AI_API_KEY`), and
   forwards to the first configured provider base URL
-  (`ANTHROPIC_BASE_URL`; `OPENAI_BASE_URL` or `OPENAI_API_BASE`; or
-  `GOOGLE_BASE_URL`) or its public endpoint. It raises `RouteRefused` for a model that
-  is not declared and `RuntimeError` when its provider has no host key. A host may
-  raise `RouteRefused` to deny a call; other route errors propagate. A host that sends
-  another model name upstream than the declared one sets `Route.caller_model` to the
-  declared model it matched, so, under `usage_detail`, the call's record keeps both
-  names.
+  (`ANTHROPIC_BASE_URL` or `ANTHROPIC_API_BASE`; `OPENAI_BASE_URL` or
+  `OPENAI_API_BASE`; or `GOOGLE_BASE_URL`, `GEMINI_API_BASE` or
+  `GOOGLE_GEMINI_BASE_URL`) or its public endpoint. It raises `RouteRefused` for a
+  model that is not declared and `RuntimeError` when its provider has no host key. A
+  host may raise `RouteRefused` to deny a call; other route errors propagate. A host
+  that sends another model name upstream than the declared one sets
+  `Route.caller_model` to the declared model it matched, so, under `usage_detail`, the
+  call's record keeps both names.
 * `protected_values()` returns values that must neither enter the sandbox nor appear
   in records. The default returns the configured default-route keys.
 * `open_event_sink(trial)` opens the destination for the trial's Inspect events. The
