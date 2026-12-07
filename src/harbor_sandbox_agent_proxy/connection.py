@@ -6,6 +6,9 @@ import dataclasses
 from typing import Final
 
 from harbor.agents.base import BaseAgent
+from harbor.agents.installed.claude_code import ClaudeCode
+from harbor.agents.installed.codex import Codex
+from harbor.agents.installed.gemini_cli import GeminiCli
 
 from ._harbor_compat import agent_variables, provider_variables, resolved_provider
 
@@ -72,6 +75,25 @@ def served_connection_env(*, key: str, port: int) -> dict[str, str]:
             ).proxy_env(key=key, port=port)
         )
     return environment
+
+
+def harbor_connection_names() -> frozenset[str]:
+    """Every API-key and base-URL variable Harbor declares for a provider the relay serves.
+
+    Beside Harbor's provider table, this holds the names Harbor's own Claude Code, Codex
+    and Gemini CLI agents declare for themselves. The wrapped agent's own names are in
+    its ``AgentConnection`` too, so the relay's phase sets them whichever agent it is.
+    """
+    names: set[str] = set()
+    for provider in PROXY_BASE_PATHS:
+        table = provider_variables(provider)
+        if table is None:
+            raise RuntimeError(f"Harbor's provider table has no {provider!r} entry")
+        names.update(table.api_key_envs, table.base_url_envs)
+    for agent_class in (ClaudeCode, Codex, GeminiCli):
+        own = agent_variables(agent_class.MODEL_CONNECTION)
+        names.update(own.api_key_envs, own.base_url_envs)
+    return frozenset(names)
 
 
 def _names(
