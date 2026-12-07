@@ -6,9 +6,10 @@ import shlex
 from typing import Final, override
 
 from harbor.agents.installed.base import BaseInstalledAgent
-from harbor.agents.model_connection import ModelConnectionSpec
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+
+from .._harbor_compat import ModelConnectionSpec
 
 HOST_KEY: Final = "host-key-not-for-sandbox"
 _MCP_URL: Final = "http://localhost:13131/mcp/e2e-tools"
@@ -196,11 +197,7 @@ class _E2EAgent(BaseInstalledAgent):
 class MessagesAgent(_E2EAgent):
     """A Claude Code-shaped agent that uses the Messages API and MCP tool names."""
 
-    MODEL_CONNECTION = ModelConnectionSpec(
-        default_provider="anthropic",
-        api_key_envs=("ANTHROPIC_API_KEY",),
-        base_url_envs=("ANTHROPIC_BASE_URL",),
-    )
+    MODEL_CONNECTION = ModelConnectionSpec(default_provider="anthropic")
     dialect = "messages"
 
     @staticmethod

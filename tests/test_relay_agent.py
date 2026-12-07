@@ -15,7 +15,6 @@ from uuid import uuid4
 import harbor.agents.base as agent_base
 import harbor.agents.capabilities as agent_capabilities
 import harbor.agents.installed.base as installed_agent_base
-import harbor.agents.model_connection as model_connection
 import harbor.agents.options as agent_options
 import harbor.environments.base as environment_base
 import harbor.models.agent.context as agent_context
@@ -23,7 +22,7 @@ import harbor.models.task.config as task_config
 import pydantic
 import pytest
 
-from harbor_sandbox_agent_proxy import agent, trial_relay
+from harbor_sandbox_agent_proxy import _harbor_compat, agent, trial_relay
 from harbor_sandbox_agent_proxy.config import RelayConfig
 from harbor_sandbox_agent_proxy.environment import RelayEnvironment
 from harbor_sandbox_agent_proxy.outcome import RelayOutcome
@@ -37,14 +36,19 @@ RELAY: dict[str, object] = {
     "declared_models": ["anthropic/claude-test"],
 }
 RESUMABLE = agent_capabilities.AgentCapabilities(resume=True, load_atif_trajectory=True)
+PROXY_BASE_URLS = dict.fromkeys(
+    ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE")
+    if _harbor_compat.AGENT_AUTH_RESOLUTION
+    else ("ANTHROPIC_BASE_URL",),
+    "http://localhost:13131",
+)
+"""Each Anthropic base-URL name Harbor declares, pointed at the sandbox relay."""
 
 
 class InstalledAgent(installed_agent_base.BaseInstalledAgent):
     latest: ClassVar[InstalledAgent | None] = None
     capabilities: ClassVar[agent_capabilities.AgentCapabilities] = RESUMABLE
-    MODEL_CONNECTION: ClassVar[model_connection.ModelConnectionSpec] = (
-        model_connection.ModelConnectionSpec(default_provider="anthropic")
-    )
+    MODEL_CONNECTION = _harbor_compat.ModelConnectionSpec(default_provider="anthropic")
     seen_mcp_servers: list[task_config.MCPServerConfig]
     calls: list[str]
     setup_timeout_sec: object
@@ -339,7 +343,7 @@ async def test_installed_agent_setup_receives_declared_proxy_connection(
         "PERSISTENT": "kept",
         "UNMANAGED": "kept",
         "ANTHROPIC_API_KEY": wrapper._agent_key,
-        "ANTHROPIC_BASE_URL": "http://localhost:13131",
+        **PROXY_BASE_URLS,
     }
     assert host_key not in setup_env.values()
     assert environment.relay is None
@@ -410,7 +414,7 @@ async def test_installed_agent_gets_proxy_environment_and_bridged_servers_only_f
     assert inner.extra_env == {
         "UNMANAGED": "kept",
         "ANTHROPIC_API_KEY": wrapper._agent_key,
-        "ANTHROPIC_BASE_URL": "http://localhost:13131",
+        **PROXY_BASE_URLS,
     }
     assert "ANTHROPIC_SMALL_FAST_MODEL" not in inner.extra_env
     assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in inner.extra_env

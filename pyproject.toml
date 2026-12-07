@@ -31,7 +31,7 @@ sandbox-agent-proxy = "harbor_sandbox_agent_proxy.plugin:SandboxAgentProxyPlugin
 
 [project.optional-dependencies]
 harbor = [
-    "harbor>=0.23.0,<0.25",
+    "harbor>=0.23.0,<0.29",
     "mcp>=1.23.0",
 ]
 providers = [

@@ -70,11 +70,14 @@ KEY_VARIABLES: Final[dict[str, tuple[str, ...]]] = {
 """Harbor's public-provider API-key environment variables by provider."""
 
 BASE_URL_VARIABLES: Final[dict[str, tuple[str, ...]]] = {
-    "anthropic": ("ANTHROPIC_BASE_URL",),
+    "anthropic": ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"),
     "openai": ("OPENAI_BASE_URL", "OPENAI_API_BASE"),
-    "google": ("GOOGLE_BASE_URL",),
+    "google": ("GOOGLE_BASE_URL", "GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL"),
 }
-"""Harbor's public-provider base-URL environment variables by provider."""
+"""Every public-provider base-URL environment variable a supported Harbor reads.
+
+Each tuple keeps Harbor's order; an older Harbor reads a leading part of it.
+"""
 
 PUBLIC_BASE_URLS: Final[dict[str, str]] = {
     "anthropic": "https://api.anthropic.com",

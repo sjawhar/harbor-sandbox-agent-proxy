@@ -28,6 +28,7 @@ from harbor.utils.env import resolve_env_vars
 from harbor.utils.import_path import import_class
 
 from .config import RelayConfig
+from .connection import harbor_connection_names
 from .outcome import EventSink, JsonOutcomeSink, RelayOutcome, TrialIdentity
 from .routing import ModelCall, Route, default_protected_values, default_route
 from .task_metadata import BridgedMcpServer, read_bridged_servers
@@ -41,23 +42,31 @@ _TESTS_MIRROR_PREFIX = _TESTS_MIRROR_TEMPLATE.rstrip("X")
 _ROOT_UID = 0
 _REFUSED_EXIT = 3
 
-MANAGED_PROVIDER_VARIABLES = frozenset(
-    {
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENERATIVE_AI_API_KEY",
-        "GOOGLE_GEMINI_BASE_URL",
-        "OPENAI_API_BASE",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "VERTEX_API_KEY",
-        "GOOGLE_VERTEX_BASE_URL",
-    }
+MANAGED_PROVIDER_VARIABLES = (
+    frozenset(
+        {
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "OPENAI_API_BASE",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "VERTEX_API_KEY",
+            "GOOGLE_VERTEX_BASE_URL",
+        }
+    )
+    | harbor_connection_names()
 )
+"""Model-connection variables the sandbox receives only as the relay's phase sets them.
+
+Every name the installed Harbor declares for a relayed provider or agent is one; the
+fixed names also cover credentials that no supported Harbor declares.
+"""
 
 
 class SeparateVerifierEnvironmentError(RuntimeError):
@@ -353,8 +362,13 @@ class RelayEnvironment(BaseEnvironment):
         relay: object,
         **kwargs: Any,
     ) -> None:
-        if "mounts" in kwargs and not binds_trial_agent_dir(
-            trial_paths, kwargs["mounts"]
+        # Harbor 0.23 and 0.24 pass the mounts a trial makes as ``mounts``; 0.25 and
+        # later pass them as ``auto_mounts``, beside the job's own ``mounts``.
+        harbor_mounts = [
+            kwargs[name] for name in ("mounts", "auto_mounts") if name in kwargs
+        ]
+        if harbor_mounts and not any(
+            binds_trial_agent_dir(trial_paths, mounts) for mounts in harbor_mounts
         ):
             raise SeparateVerifierEnvironmentError(SEPARATE_VERIFIER_UNSUPPORTED)
         self.config = RelayConfig.model_validate(relay)

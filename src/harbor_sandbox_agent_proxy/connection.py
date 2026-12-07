@@ -6,11 +6,11 @@ import dataclasses
 from typing import Final
 
 from harbor.agents.base import BaseAgent
-from harbor.agents.model_connection import (
-    PROVIDERS,
-    ModelConnectionSpec,
-    resolve_model_connection,
-)
+from harbor.agents.installed.claude_code import ClaudeCode
+from harbor.agents.installed.codex import Codex
+from harbor.agents.installed.gemini_cli import GeminiCli
+
+from ._harbor_compat import agent_variables, provider_variables, resolved_provider
 
 PROXY_BASE_PATHS: Final = {
     "anthropic": "",
@@ -44,20 +44,21 @@ def agent_connection(
     spec = agent_class.MODEL_CONNECTION
     if spec is None:
         raise ValueError(f"{agent_class.__name__} declares no model connection")
-    provider = _resolved_provider(spec, model_name)
+    provider = resolved_provider(spec, model_name)
     if provider not in PROXY_BASE_PATHS:
         raise ValueError(
             f"the relay serves anthropic, google and openai providers, not {provider!r}"
         )
-    provider_access = PROVIDERS.get(provider)
-    if provider_access is None:
+    provider_names = provider_variables(provider)
+    if provider_names is None:
         raise ValueError(
             f"the relay serves anthropic, google and openai providers, not {provider!r}"
         )
+    agent_names = agent_variables(spec)
     return AgentConnection(
         provider,
-        _names(spec.api_key_envs, provider_access.api_key_envs),
-        _names(spec.base_url_envs, provider_access.base_url_envs),
+        _names(agent_names.api_key_envs, provider_names.api_key_envs),
+        _names(agent_names.base_url_envs, provider_names.base_url_envs),
     )
 
 
@@ -65,18 +66,34 @@ def served_connection_env(*, key: str, port: int) -> dict[str, str]:
     """Point every public-provider verifier variable at the sandbox relay."""
     environment: dict[str, str] = {}
     for provider in ("anthropic", "google", "openai"):
-        access = PROVIDERS[provider]
+        names = provider_variables(provider)
+        if names is None:
+            raise RuntimeError(f"Harbor's provider table has no {provider!r} entry")
         environment.update(
             AgentConnection(
-                provider, access.api_key_envs, access.base_url_envs
+                provider, names.api_key_envs, names.base_url_envs
             ).proxy_env(key=key, port=port)
         )
     return environment
 
 
-def _resolved_provider(spec: ModelConnectionSpec, model_name: str | None) -> str | None:
-    connection = resolve_model_connection(model_name, spec, lambda *_names: None)
-    return connection.provider
+def harbor_connection_names() -> frozenset[str]:
+    """Every API-key and base-URL variable Harbor declares for a provider the relay serves.
+
+    Beside Harbor's provider table, this holds the names Harbor's own Claude Code, Codex
+    and Gemini CLI agents declare for themselves. The wrapped agent's own names are in
+    its ``AgentConnection`` too, so the relay's phase sets them whichever agent it is.
+    """
+    names: set[str] = set()
+    for provider in PROXY_BASE_PATHS:
+        table = provider_variables(provider)
+        if table is None:
+            raise RuntimeError(f"Harbor's provider table has no {provider!r} entry")
+        names.update(table.api_key_envs, table.base_url_envs)
+    for agent_class in (ClaudeCode, Codex, GeminiCli):
+        own = agent_variables(agent_class.MODEL_CONNECTION)
+        names.update(own.api_key_envs, own.base_url_envs)
+    return frozenset(names)
 
 
 def _names(

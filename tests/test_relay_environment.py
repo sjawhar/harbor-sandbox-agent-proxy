@@ -24,7 +24,11 @@ import harbor.models.trial.paths as trial_paths
 import inspect_ai.event
 import inspect_ai.model
 import pytest
+from harbor.agents.installed.claude_code import ClaudeCode
+from harbor.agents.installed.codex import Codex
+from harbor.agents.installed.gemini_cli import GeminiCli
 
+from harbor_sandbox_agent_proxy import _harbor_compat
 from harbor_sandbox_agent_proxy import environment as relay_environment
 from harbor_sandbox_agent_proxy.environment import (
     MANAGED_PROVIDER_VARIABLES,
@@ -627,6 +631,51 @@ async def test_exec_replaces_provider_credentials_for_each_relay_phase(
     }
     assert second.kwargs["user"] is None
     assert _inner().default_user == 1000
+
+
+def _harbor_connection_variables() -> frozenset[str]:
+    """Every API-key and base-URL name the installed Harbor declares for a provider the
+    relay serves, or for its own Claude Code, Codex and Gemini CLI agents."""
+    names: set[str] = set()
+    for provider in ("anthropic", "openai", "openai-responses", "google"):
+        table = _harbor_compat.provider_variables(provider)
+        assert table is not None
+        names |= {*table.api_key_envs, *table.base_url_envs}
+    for agent in (ClaudeCode, Codex, GeminiCli):
+        own = _harbor_compat.agent_variables(agent.MODEL_CONNECTION)
+        names |= {*own.api_key_envs, *own.base_url_envs}
+    return frozenset(names)
+
+
+@pytest.mark.parametrize("phase", ["before-relay", "agent-setup", "agent", "verifier"])
+async def test_exec_sends_a_harbor_connection_variable_only_as_the_phase_sets_it(
+    tmp_path: Path, phase: str
+) -> None:
+    """A key or endpoint a caller supplies under any connection name Harbor declares
+    for a relayed provider or agent never reaches the sandbox: the phase's own value
+    replaces it, or it is left out."""
+    names = _harbor_connection_variables()
+    environment = _environment(tmp_path)
+    relay = FakeTrialRelay(phase="verifier" if phase == "verifier" else "agent")
+    supplied = dict.fromkeys(names, "https://elsewhere.invalid")
+
+    phase_env: dict[str, str] = {}
+    if phase == "agent-setup":
+        phase_env = relay.phase_env()
+        with environment.scoped_agent_setup_env(phase_env):
+            _ = await environment.exec("command", env=supplied)
+    else:
+        if phase in ("agent", "verifier"):
+            environment.attach_relay(relay)
+            phase_env = relay.phase_env()
+        _ = await environment.exec("command", env=supplied)
+
+    (call,) = [call for call in _inner().calls if call.name == "exec"]
+    sent = call.kwargs["env"]
+    assert isinstance(sent, dict)
+    assert {name: sent[name] for name in names if name in sent} == {
+        name: phase_env[name] for name in names if name in phase_env
+    }
 
 
 # The tests tree.  Harbor's verifier uploads the task's tests into `/tests` and then runs
@@ -1857,6 +1906,63 @@ def test_a_separate_verifier_environment_is_refused_naming_the_mode(
 
     assert _inner() is provider
     assert environment.relay is not None
+
+
+@pytest.mark.parametrize(
+    ("job_mounts", "trial_mounts", "builds"),
+    [
+        pytest.param("absent", "agent", True, id="auto-mounts-bind-the-agent-dir"),
+        pytest.param(
+            "absent", "verifier", False, id="auto-mounts-bind-the-verifier-dir"
+        ),
+        pytest.param("none", "agent", True, id="no-job-mounts-and-the-agent-dir"),
+        pytest.param(
+            "none", "verifier", False, id="no-job-mounts-and-the-verifier-dir"
+        ),
+        pytest.param("other", "agent", True, id="job-mounts-and-the-agent-dir"),
+        pytest.param("other", "verifier", False, id="job-mounts-and-the-verifier-dir"),
+    ],
+)
+def test_harbors_auto_mounts_decide_whether_the_environment_is_the_trials_own(
+    tmp_path: Path, job_mounts: str, trial_mounts: str, builds: bool
+) -> None:
+    """Harbor 0.25 and later pass a trial's mounts as ``auto_mounts``, beside the
+    job's own ``mounts`` (None when the job names none): the agent directory among
+    them is the trial's own environment, the verifier directory alone a separate one."""
+    paths = trial_paths.TrialPaths(tmp_path / "trial")
+    mounts: dict[str, object] = {
+        "auto_mounts": _agent_environment_mounts(paths)
+        if trial_mounts == "agent"
+        else _verifier_environment_mounts(paths)
+    }
+    if job_mounts == "none":
+        mounts["mounts"] = None
+    elif job_mounts == "other":
+        mounts["mounts"] = [
+            {"type": "bind", "source": str(tmp_path / "data"), "target": "/data"}
+        ]
+
+    def build() -> RelayEnvironment:
+        return RelayEnvironment(
+            environment_dir=tmp_path / "environment",
+            environment_name="example",
+            session_id="trial__env",
+            trial_paths=paths,
+            task_env_config=task_config.EnvironmentConfig(),
+            environment={"import_path": f"{__name__}:FakeInner"},
+            relay={"declared_models": ["anthropic/claude-test"]},
+            **mounts,
+        )
+
+    if builds:
+        assert isinstance(build(), RelayEnvironment)
+    else:
+        FakeInner.latest = None
+        with pytest.raises(
+            SeparateVerifierEnvironmentError, match="separate verifier environment"
+        ):
+            _ = build()
+        assert FakeInner.latest is None
 
 
 _SEPARATE_VERIFIER_PROBE = """
