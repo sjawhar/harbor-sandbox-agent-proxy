@@ -6,9 +6,11 @@ sandbox: the agent's model calls are relayed through a host-side process that ho
 the key. It provides:
 
 - `RelayAgent` and `RelayEnvironment` import-path wrappers for a Harbor job;
-- a sandbox-side model proxy that uses Inspect AI's existing bridge interfaces; and
+- a sandbox-side model proxy that uses Inspect AI's existing bridge interfaces;
 - a `sandbox-agent-proxy` Harbor observer plugin, which records a redacted
-  per-trial outcome at `sandbox-agent-proxy/outcome.json`.
+  per-trial outcome at `sandbox-agent-proxy/outcome.json`; and
+- an optional per-trial token budget for the agent's model calls, which can also run
+  as a shadow that only records where it would have applied.
 
 Everything a host decides is implemented by subclassing `RelayEnvironment`. The
 package supplies defaults that work for a plain `harbor run`, so it has no dependency
@@ -169,6 +171,107 @@ harbor run --config job.json --yes --plugin sandbox-agent-proxy
 
 The included e2e suite drives this command against Harbor's Docker environment and
 checks the recorded outcome.
+
+## Per-trial token budget
+
+`token_budget` is an optional limit on the tokens the agent's model calls may use in one
+trial. Set the same object in both wrappers' `relay` config (the agent does not open its
+relay when the two differ); with no `token_budget`, nothing is accounted and nothing
+changes.
+
+```json
+"token_budget": {
+  "limit": 10000000,
+  "rule": "harbor-growth/1",
+  "overshoot": "none",
+  "unknown_usage": "stop",
+  "enforce": true,
+  "hsap_commit": "<the package commit the trial runs>",
+  "output_ceiling": {"claude-sonnet-4-5": 64000},
+  "profiles": {
+    "claude-sonnet-4-5": {
+      "id": "anthropic-messages/claude-sonnet-4-5/text",
+      "credit": "none",
+      "bound_source": "<the provider contract that bounds input and output>",
+      "bound_version": "<its version>",
+      "route_injected_tokens_max": 0,
+      "route_bound_source": "<the gateway configuration that bounds what it adds>",
+      "route_bound_version": "<its version>"
+    }
+  }
+}
+```
+
+`output_ceiling` and `profiles` name every declared model, without its provider prefix; a
+host whose route sends another name upstream is accounted under the declared model its
+`Route.caller_model` names. A profile's bounds are trusted configuration: the limit holds
+only as far as they hold for the routed model and gateway.
+
+**How a call is charged.** Before each upstream attempt, the budget reserves its whole
+request: every byte of the forwarded JSON counts as one input token, plus the profile's
+`route_injected_tokens_max`, and the request's output limit counts as output (`n` and
+Gemini's `candidateCount` multiply it, up to `max_branches`; a thinking budget needs a
+`thinking_ceiling`). A request with no output limit is refused unless
+`inject_output_limit` sets it to the model's ceiling. The attempt is sent only while the
+tokens spent, the reservations of attempts in flight and its own fit the limit. Once it
+ends, it is charged the prompt, output and server-side iteration tokens the provider
+reported; a count the provider did not report is charged at its reservation, and an
+attempt that never reached the provider, or got one of `zero_charge_statuses` with no
+usage, is charged nothing. With `"credit": "eligible"` (which needs `credit_evidence`), a
+prompt prefix measured for an earlier request of the same conversation is not charged
+again; with `"none"`, every prompt is charged in full. Charges commit in the order the
+attempts were admitted. The verifier's calls are measured but never charged.
+
+**When the limit is reached.** Once the committed spend reaches `limit`, every later agent
+call is refused before it is sent. A request that cannot fit is refused at once when
+nothing is in flight, and otherwise waits up to `wait_seconds` (900 by default) for
+in-flight attempts to settle. `"overshoot": "one_call"` admits one request that crosses
+the limit when nothing is in flight. With `"unknown_usage": "stop"`, an attempt whose
+usage is not fully reported also stops admission, and a measured count above its
+reservation always does. A refused call gets a provider error, status 400 (429 after a
+wait times out), whose message ends with ` [hsap-budget-code:<code>]`; the agent's client
+sees it as an ordinary API error. Request shapes whose cost cannot be bounded in advance
+(images, files, audio, a server-held conversation such as `previous_response_id` or
+`store: true`, or an envelope key the budget does not know) are refused the same way
+before confinement. The codes are `token_budget`, `token_budget_insufficient`,
+`token_budget_wait`, `budget_closed`, `usage_unknown`, `unsupported_input`,
+`unsupported_model_profile`, `output_limit_required`, `invalid_request_value`,
+`invalid_reservation`, `reservation_too_large`, `unbounded_thinking` and
+`bound_violated`; usage.jsonl's `refused` uses the same codes.
+
+**What it records.** An enforcing budget appends every admission, settlement, commit and
+refusal to `sandbox-agent-proxy/budget.jsonl`, fsynced before the call goes on, keeps a
+snapshot in `budget.json`, and holds `budget.lock` while it writes. The journal, not the
+snapshot, is the record: `harbor_sandbox_agent_proxy.budget.read_budget(trial_dir)`
+replays and checks it, and `classify_ending` sorts a finished trial into a natural
+ending, a budget ending (a durable refusal whose message is in the agent's terminal
+error), an accounting-censored result or a harness failure, keeping the grade in every
+case. The outcome and each call's record carry a `budget` object, and so does each usage
+line. The journal and snapshot count toward `max_recorded_bytes`.
+
+**Shadow mode.** With `"enforce": false`, the budget only observes: every call is
+forwarded, answered and recorded exactly as with no budget, and nothing is refused. Each
+call the enforcing budget would have refused, and each accounting or storage failure,
+becomes a `would_refuse` event in `sandbox-agent-proxy/budget-shadow.jsonl`, beside a
+`usage` event per attempt with its measured counts and reservation. Its policy may be
+invalid, which it reports the same way. One background thread writes these files behind
+a queue of 256 operations, so storage never delays a call; a full queue drops an
+observation, never a call. After the proxy stops, the trial waits at most one second for
+the writer, and a final `observation_status` event reports dropped observations, errors
+and a timeout: coverage is complete only when it says so. Shadow files do not count
+toward `max_recorded_bytes`.
+
+A task can require an enforcing budget with an exact limit; the environment then refuses
+to start without one, with a shadow, or with another limit:
+
+```toml
+[metadata.sandbox_agent_proxy]
+token_budget_required = true
+token_budget_limit = 10000000
+```
+
+`tests/budget_replay.py` recomputes a trial's charges offline from an export of its
+requests and the journal's committed charges, independently of the budget's code.
 
 ## Development
 
