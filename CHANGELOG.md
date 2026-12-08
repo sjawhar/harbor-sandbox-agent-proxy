@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - `record` (default `full`) chooses what the relay keeps. No earlier release had usage mode.
   - `full` retains recorded call payloads and Inspect events for outcome.json and the verifier's conversation.
