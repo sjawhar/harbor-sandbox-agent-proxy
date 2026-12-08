@@ -115,6 +115,7 @@ failure's error message has no such suffix, and its retry wait ignores any
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import enum
@@ -129,6 +130,16 @@ import httpx
 import pydantic
 
 from ._inspect_compat import PROVIDER_ERROR_KEY
+from .budget import (
+    RULE,
+    Attempt,
+    BudgetRefused,
+    Plan,
+    TrialBudget,
+    encode_refusal_code,
+)
+from .budget_shadow import ShadowBudget, ShadowObservation
+from .budget_usage import Measurement, UsageMeter
 from .routing import ModelCall, RequestDialect, RouteCall, RouteRefused, endpoint_url
 
 if TYPE_CHECKING:
@@ -506,6 +517,9 @@ class RelayCall(pydantic.BaseModel):
         default=None, exclude_if=_is_none
     )
     response_id: str | None = pydantic.Field(default=None, exclude_if=_is_none)
+    budget: dict[str, pydantic.JsonValue] | None = pydantic.Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 # Receives each call the relay exchanged or refused, as the call completes.
@@ -545,6 +559,9 @@ class _Forwarder:
     record: RecordCall
     client: httpx.AsyncClient
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None
+    budget: TrialBudget | None = None
+    usage_only: bool = False
+    shadow: ShadowBudget | None = None
     usage: dict[RelayPhase, _PhaseUsage] = dataclasses.field(
         default_factory=lambda: {"agent": _PhaseUsage(), "verifier": _PhaseUsage()}
     )
@@ -574,14 +591,32 @@ def relay_methods(
     record: RecordCall,
     client: httpx.AsyncClient,
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None = None,
+    budget: TrialBudget | None = None,
+    usage_only: bool = False,
+    shadow: ShadowBudget | None = None,
 ) -> dict[str, GenerateMethod]:
-    """Build the four handlers, optionally reporting one recorded-cap receipt per phase."""
+    """Build the four handlers, optionally reporting one recorded-cap receipt per phase
+    and accounting the agent phase's calls against a per-trial token ``budget``.
+
+    An enforcing ``budget`` gates and charges each agent call. A ``shadow``, or a
+    ``budget`` whose config does not enforce, only observes: every call is forwarded,
+    answered and recorded exactly as with no budget."""
+    if budget is not None and not budget.config.enforce:
+        shadow = shadow or ShadowBudget(
+            budget.config, budget.directory, budget.trial, ledger=budget
+        )
+        budget = None
+    if budget is not None and shadow is not None:
+        raise ValueError("choose one budget mode: enforcing or shadow")
     forwarder = _Forwarder(
         policy=policy,
         route=route,
         record=record,
         client=client,
         record_terminal_receipt=record_terminal_receipt,
+        budget=budget,
+        usage_only=usage_only,
+        shadow=shadow,
     )
     endpoints = (
         _Endpoint(
@@ -655,6 +690,24 @@ class _Call:
         self._model: str | None = None
         self._caller_model: str | None = None
         self._json_data: dict[str, pydantic.JsonValue] = json_data
+        # A token budget gates and charges only the agent's calls; the verifier's are
+        # measured without spending the agent's allocation.
+        self._budget: TrialBudget | None = (
+            forwarder.budget if self._phase == "agent" else None
+        )
+        self._compact_record: bool = (
+            forwarder.budget is not None and forwarder.usage_only
+        )
+        self._budget_attempts: list[dict[str, object]] = []
+        self._budget_code: str | None = None
+        self._budget_status: int = 400
+        self._call_id: str = secrets.token_hex(16)
+        self._plan: Plan | None = None
+        self._shadow: ShadowBudget | None = (
+            forwarder.shadow if self._phase == "agent" else None
+        )
+        self._shadow_surface_ok: bool = True
+        self._shadow_plan: Plan | None = None
 
     async def forward(self) -> dict[str, pydantic.JsonValue]:
         method = self._endpoint.method
@@ -674,6 +727,7 @@ class _Call:
         stripped: list[str] = []
         try:
             body = self._json_data
+            self._budget_preflight(body)
             stripped = self._endpoint.confine(body, self._policy)
             route = await self._forwarder.route(
                 ModelCall(
@@ -687,6 +741,9 @@ class _Call:
             if body.get("model") != self._model:
                 body["model"] = self._model
             self._endpoint.normalize(body)
+            self._plan_budgets(body)
+        except BudgetRefused as refusal:
+            return await self._refuse_budget(method, refusal)
         except RouteRefused as refusal:
             return await self._refuse(
                 f"{method}: {refusal}",
@@ -724,6 +781,7 @@ class _Call:
             for key, value in headers.items()
             if key.lower() not in _AUTH_HEADER_NAMES
         }
+        self._adopt_host_call_id(recorded_headers)
 
         # 4) Reserve this request synchronously before the first await. Python cannot
         # interleave another request between this reservation and the gateway await, so a
@@ -750,6 +808,13 @@ class _Call:
                 self._endpoint,
                 max_attempts=self._policy.max_attempts,
                 detail=self._policy.usage_detail,
+                budget=self._budget,
+                plan=self._plan,
+                call_id=self._call_id,
+                budget_facts=self._budget_attempts,
+                meter_enabled=self._forwarder.budget is not None,
+                shadow=self._shadow,
+                shadow_plan=self._shadow_plan,
             )
             status, resp_body = answer.status, answer.body
             response_headers = _recorded_response_headers(
@@ -782,9 +847,79 @@ class _Call:
                 message += f" (retry-after: {json.dumps(answer.retry_after)})"
             payload = _error_payload(status, message, resp_body)
             return {PROVIDER_ERROR_KEY: payload}
+        except BudgetRefused as refusal:
+            return await self._refuse_budget(method, refusal)
         finally:
             if not recorded:
                 self._release_reservation(reservation_bytes)
+
+    def _plan_budgets(self, body: dict[str, pydantic.JsonValue]) -> None:
+        """Plan this agent call's normalized ``body`` for the budget, or for the
+        shadow, keyed by the declared model the host's route matched when it names
+        one. The shadow plans a copy, so the forwarded body is left as it was."""
+        assert self._model is not None
+        profile_model = _declared_bare_name(self._caller_model)
+        if self._budget is not None:
+            self._plan = self._budget.prepare(
+                self._endpoint.dialect,
+                self._model,
+                body,
+                profile_model=profile_model,
+            )
+        if self._shadow is not None and self._shadow_surface_ok:
+            self._shadow_plan = self._shadow.prepare(
+                self._endpoint.dialect,
+                self._model,
+                body,
+                self._call_id,
+                profile_model=profile_model,
+            )
+
+    def _adopt_host_call_id(self, headers: Mapping[str, str]) -> None:
+        """Key a budgeted call by the host's own call id when its route sets one."""
+        if self._forwarder.budget is not None:
+            self._call_id = _host_call_id(headers) or self._call_id
+
+    def _budget_preflight(self, body: dict[str, pydantic.JsonValue]) -> None:
+        """Refuse an agent call once the budget has stopped admitting, and any request
+        shape the budget cannot bound, before confinement touches it. A shadow only
+        records whether it would have refused the shape."""
+        if self._shadow is not None:
+            self._shadow_surface_ok = self._shadow.surface(
+                self._endpoint.dialect, body, self._call_id
+            )
+        budget = self._budget
+        if budget is None:
+            return
+        stopped = budget.latch_cause or budget.admission_fence
+        if budget.config.enforce and stopped:
+            budget.refuse(self._call_id, stopped, 0)
+        budget.validate_surface(self._endpoint.dialect, body)
+
+    async def _refuse_budget(
+        self, method: str, refusal: BudgetRefused
+    ) -> dict[str, pydantic.JsonValue]:
+        """Answer a budget refusal with its status and closed code."""
+        self._budget_status = refusal.status
+        self._budget_code = refusal.code
+        return await self._refuse(
+            f"{method}: {refusal}", request={"__refused__": refusal.code}
+        )
+
+    def _budget_record(self) -> dict[str, pydantic.JsonValue] | None:
+        """The call's budget facts for its record: its id, its refusal code and each
+        attempt's settlement; ``None`` when the trial has no budget."""
+        if self._forwarder.budget is None:
+            return None
+        attempts: list[pydantic.JsonValue] = [
+            _JSON_VALUE.validate_python(facts) for facts in self._budget_attempts
+        ]
+        return {
+            "phase": self._phase,
+            "call_id": self._call_id,
+            "refusal_code": self._budget_code,
+            "attempts": attempts,
+        }
 
     async def _refuse(
         self,
@@ -795,7 +930,13 @@ class _Call:
         stripped: list[str] | None = None,
     ) -> dict[str, pydantic.JsonValue]:
         """Answer with a provider error; record the refusal unless the phase is over its caps."""
-        payload = _error_payload(None, message, None)
+        if self._budget_code:
+            message = encode_refusal_code(message, self._budget_code)
+        payload = _error_payload(
+            self._budget_status if self._budget_code else None, message, None
+        )
+        if self._budget_code:
+            payload["code"] = self._budget_code
         if not self._over_caps():
             await self._emit(
                 None,
@@ -852,8 +993,14 @@ class _Call:
             response_headers=response_headers or {},
             transport_failure=transport_failure,
             response_id=response_id,
+            budget=self._budget_record(),
         )
         await self._forwarder.record(call)
+        if self._compact_record:
+            if reservation_bytes is None:
+                self._usage.calls += 1
+            self._usage.recorded_bytes = self._compact_recorded_bytes()
+            return
         actual_bytes = len(call.model_dump_json().encode("utf-8"))
         if reservation_bytes is None:
             self._usage.calls += 1
@@ -861,20 +1008,38 @@ class _Call:
         else:
             self._usage.recorded_bytes += actual_bytes - reservation_bytes
 
+    def _compact_recorded_bytes(self) -> int:
+        """What a budgeted usage-only trial has written: its usage lines and its
+        budget journal and snapshot, which stand in for the call records it keeps none of."""
+        assert self._forwarder.budget is not None
+        return self._forwarder.budget.recorded_bytes()
+
+    def _recorded_bytes(self) -> int:
+        """The bytes this phase counts against its recording cap. An enforcing budget's
+        journal and snapshot count too; a shadow's files never do."""
+        budget = self._forwarder.budget
+        if self._compact_record:
+            return self._compact_recorded_bytes()
+        accounting = budget.accounting_bytes() if budget is not None else 0
+        return self._usage.recorded_bytes + accounting
+
     def _over_caps(self) -> bool:
         """Whether recording even a compact refusal would breach a count/byte cap."""
         return (
             self._usage.calls >= self._policy.max_calls
-            or self._usage.recorded_bytes >= self._policy.max_recorded_bytes
+            or self._recorded_bytes() >= self._policy.max_recorded_bytes
         )
 
     def _caps_refusal(self, request_size: int) -> str | None:
         """The per-phase cap this call breaches, or ``None`` when it is within every cap."""
+        if self._compact_record:
+            self._usage.recorded_bytes = self._compact_recorded_bytes()
+        recorded_bytes = self._recorded_bytes()
         if self._usage.calls >= self._policy.max_calls:
             return f"per-phase call cap of {self._policy.max_calls} reached"
         if (
-            self._usage.recorded_bytes > 0
-            and self._usage.recorded_bytes + request_size
+            recorded_bytes > 0
+            and recorded_bytes + (0 if self._compact_record else request_size)
             > self._policy.max_recorded_bytes
         ):
             record_receipt = self._forwarder.record_terminal_receipt
@@ -884,7 +1049,7 @@ class _Call:
                     RecordedByteCapReceipt(
                         phase=self._phase,
                         time=time.time(),
-                        recorded_bytes=self._usage.recorded_bytes,
+                        recorded_bytes=recorded_bytes,
                         cap=self._policy.max_recorded_bytes,
                     )
                 )
@@ -902,13 +1067,13 @@ class _Call:
         if cap is not None:
             return cap
         self._usage.calls += 1
-        self._usage.recorded_bytes += request_bytes
+        self._usage.recorded_bytes += 0 if self._compact_record else request_bytes
         return None
 
     def _release_reservation(self, request_bytes: int) -> None:
         """Undo an in-flight reservation whose call never reached the recorder."""
         self._usage.calls -= 1
-        self._usage.recorded_bytes -= request_bytes
+        self._usage.recorded_bytes -= 0 if self._compact_record else request_bytes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -940,6 +1105,13 @@ async def _send_with_retries(
     *,
     max_attempts: int,
     detail: bool,
+    budget: TrialBudget | None = None,
+    plan: Plan | None = None,
+    call_id: str = "",
+    budget_facts: list[dict[str, object]] | None = None,
+    meter_enabled: bool = False,
+    shadow: ShadowBudget | None = None,
+    shadow_plan: Plan | None = None,
 ) -> _Answer:
     """POST ``body`` in at most ``max_attempts`` attempts; return the final answer.
 
@@ -960,10 +1132,38 @@ async def _send_with_retries(
     carrying no ``retry-after``, so it is retried and waited for as one before the
     response opened. ``detail`` (``RelayPolicy.usage_detail``) says whether a streamed
     answer names the stream's ``message_start`` id and what a failed stream reported.
+
+    With a token budget, each attempt is admitted to ``budget`` before it is sent, its
+    body is the ``plan``'s serialized ``wire`` bytes, and its own ``UsageMeter``
+    measures the usage it is settled with when it ends, however it ends; each attempt's
+    settled facts are appended to ``budget_facts``. ``meter_enabled`` without a budget
+    (the verifier's calls) measures each attempt without charging it. A ``shadow``
+    queues each attempt's hypothetical admission and its measured settlement, and the
+    attempt is sent exactly as with no budget.
     """
     streaming = endpoint.provider is _Provider.GOOGLE or body.get("stream") is True
+    wire = plan.wire if plan is not None else None
     last_transport: _Answer | None = None
     for attempt in range(max_attempts):
+        observation: ShadowObservation | None = None
+        if shadow is not None:
+            branches = shadow_plan.branches if shadow_plan else 1
+            meter = shadow.meter(
+                endpoint.dialect, branches, streaming, call_id, attempt + 1
+            )
+            observation = shadow.admit(shadow_plan, call_id, attempt + 1)
+        else:
+            meter = (
+                UsageMeter(endpoint.dialect, plan.branches if plan else 1, streaming)
+                if meter_enabled
+                else None
+            )
+        item = None
+        if budget is not None:
+            assert plan is not None  # a budgeted call is always prepared
+            item = await budget.admit(plan, call_id, attempt + 1)
+        answer: _Answer | None = None
+        connect_failed = False
         try:
             if streaming:
                 answer = await _send_stream(
@@ -974,14 +1174,42 @@ async def _send_with_retries(
                     headers,
                     endpoint.assemble_stream,
                     detail=detail,
+                    meter=meter,
+                    wire=wire,
                 )
             else:
-                answer = await _send_unstreamed(method, client, url, body, headers)
+                answer = await _send_unstreamed(
+                    method, client, url, body, headers, meter=meter, wire=wire
+                )
         except httpx.HTTPError as exc:
+            connect_failed = isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
             last_transport = _transport_answer(method, exc)
-        else:
-            status = answer.status
-            retryable = status in _RETRY_STATUSES or 500 <= status < 600
+        finally:
+            status = None if answer is None else answer.status
+            if shadow is not None:
+                _settle_shadow(
+                    shadow,
+                    observation,
+                    meter,
+                    plan=shadow_plan,
+                    call_id=call_id,
+                    attempt=attempt + 1,
+                    status=status,
+                    connect_failed=connect_failed,
+                )
+            elif meter is not None:
+                facts = _settle_attempt(
+                    budget,
+                    item,
+                    meter,
+                    attempt=attempt + 1,
+                    status=status,
+                    connect_failed=connect_failed,
+                )
+                if budget_facts is not None:
+                    budget_facts.append(facts)
+        if answer is not None:
+            retryable = answer.status in _RETRY_STATUSES or 500 <= answer.status < 600
             if not retryable or attempt == max_attempts - 1:
                 return answer
             await anyio.sleep(_retry_delay(attempt, answer.retry_after))
@@ -991,6 +1219,86 @@ async def _send_with_retries(
         await anyio.sleep(_retry_delay(attempt, None))
     assert last_transport is not None  # the loop only breaks after a transport failure
     return last_transport
+
+
+def _settle_attempt(
+    budget: TrialBudget | None,
+    item: Attempt | None,
+    meter: UsageMeter,
+    *,
+    attempt: int,
+    status: int | None,
+    connect_failed: bool,
+) -> dict[str, object]:
+    """Settle one ended attempt with what its meter measured; return its facts.
+
+    ``status`` is the attempt's final answer status, ``None`` when it raised. The status
+    the budget reads is the one the upstream's response opened with, when it opened. A
+    complete measurement that still ends in an error (a stream that opened with a 2xx
+    and then failed, or an attempt that raised) is a terminal error. An attempt with no
+    budget admission (the verifier's) is measured and charged nothing.
+    """
+    usage = meter.measurement()
+    if budget is None or item is None:
+        return dict(
+            state="verifier",
+            n=usage.n,
+            o=usage.o,
+            charge=0,
+            attempt=attempt,
+            rule=RULE,
+        )
+    opened = meter.http_status
+    return budget.settle(
+        item,
+        usage,
+        sent=True,
+        status=opened if opened is not None else status,
+        connect_failed=connect_failed,
+        terminal_error=_terminal_error(usage, opened, status, connect_failed),
+    )
+
+
+def _terminal_error(
+    usage: Measurement, opened: int | None, status: int | None, connect_failed: bool
+) -> bool:
+    """Whether an attempt whose usage is complete still ended in an error: it raised,
+    or its response opened with a 2xx and then failed."""
+    return (
+        usage.complete
+        and not connect_failed
+        and (
+            status is None
+            or (status >= 400 and opened is not None and 200 <= opened < 300)
+        )
+    )
+
+
+def _settle_shadow(
+    shadow: ShadowBudget,
+    observation: ShadowObservation | None,
+    meter: UsageMeter | None,
+    *,
+    plan: Plan | None,
+    call_id: str,
+    attempt: int,
+    status: int | None,
+    connect_failed: bool,
+) -> None:
+    """Queue one ended attempt's shadow settlement, with what its meter measured."""
+    usage = meter.measurement() if meter is not None else Measurement()
+    opened = meter.http_status if meter is not None else None
+    shadow.settle(
+        observation,
+        usage,
+        plan=plan,
+        call_id=call_id,
+        attempt=attempt,
+        status=opened if opened is not None else status,
+        response_status=status,
+        connect_failed=connect_failed,
+        terminal_error=_terminal_error(usage, opened, status, connect_failed),
+    )
 
 
 def _transport_answer(method: str, error: httpx.HTTPError) -> _Answer:
@@ -1009,37 +1317,65 @@ def _transport_answer(method: str, error: httpx.HTTPError) -> _Answer:
     return _Answer(status, {"error": {"message": message}}, transport_failure=failure)
 
 
+def _open_stream(
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, pydantic.JsonValue],
+    headers: dict[str, str],
+    wire: bytes | None,
+) -> contextlib.AbstractAsyncContextManager[httpx.Response]:
+    """POST ``body`` as JSON, or the budget's serialized ``wire`` bytes when it has them."""
+    if wire is None:
+        return client.stream("POST", url, json=body, headers=headers)
+    return client.stream(
+        "POST",
+        url,
+        content=wire,
+        headers={"content-type": "application/json", **headers},
+    )
+
+
 async def _send_unstreamed(
     method: str,
     client: httpx.AsyncClient,
     url: str,
     body: dict[str, pydantic.JsonValue],
     headers: dict[str, str],
+    *,
+    meter: UsageMeter | None = None,
+    wire: bytes | None = None,
 ) -> _Answer:
     """POST ``body`` and read the whole answer (``_read_answer``).
 
     The body is kept as it was read, whatever its ``content-type``: a call that asked
     for no stream is never assembled as one. A transport error before the response
-    opens raises out of this function.
+    opens raises out of this function. ``meter`` measures the answer it read.
     """
-    async with client.stream("POST", url, json=body, headers=headers) as response:
-        return await _read_answer(method, response)
+    async with _open_stream(client, url, body, headers, wire) as response:
+        if meter is not None:
+            meter.http_status = response.status_code
+        return await _read_answer(method, response, meter)
 
 
-async def _read_answer(method: str, response: httpx.Response) -> _Answer:
+async def _read_answer(
+    method: str, response: httpx.Response, meter: UsageMeter | None = None
+) -> _Answer:
     """Read an opened ``response`` whole; return its status, its body, its headers and
     its ``retry-after``. A transport error while its body is read becomes the relay's
     502 or 504 (``_transport_answer``) with the response's headers, no ``retry-after``
-    and nothing of the body."""
+    and nothing of the body; ``meter`` measures only a body that was read whole."""
     try:
         await response.aread()
     except httpx.HTTPError as exc:
         return dataclasses.replace(
             _transport_answer(method, exc), headers=response.headers
         )
+    body = _response_body(response)
+    if meter is not None:
+        meter.observe(body)
     return _Answer(
         response.status_code,
-        _response_body(response),
+        body,
         response.headers,
         response.headers.get("retry-after"),
     )
@@ -1054,6 +1390,8 @@ async def _send_stream(
     assemble: _StreamAssembler,
     *,
     detail: bool,
+    meter: UsageMeter | None = None,
+    wire: bytes | None = None,
 ) -> _Answer:
     """POST ``body`` as a stream; return one attempt's answer: its status, its assembled
     or error body, its response headers, its ``retry-after`` and, under ``detail``, the
@@ -1072,18 +1410,22 @@ async def _send_stream(
     events are kept as they arrive, so under ``detail`` a stream that ends in an error
     event, fails to assemble or meets a transport error after its ``message_start``
     still names the upstream's id for the answer and what it reported
-    (``_failed_stream_report``).
+    (``_failed_stream_report``). ``meter`` measures each event as it arrives.
     """
-    async with client.stream("POST", url, json=body, headers=headers) as response:
+    async with _open_stream(client, url, body, headers, wire) as response:
+        if meter is not None:
+            meter.http_status = response.status_code
         content_type = response.headers.get("content-type", "")
         if not (
             200 <= response.status_code < 300
             and content_type.startswith("text/event-stream")
         ):
-            return await _read_answer(method, response)
+            return await _read_answer(method, response, meter)
         events: list[dict[str, pydantic.JsonValue]] = []
         try:
             async for event in _iter_sse_events(response):
+                if meter is not None:
+                    meter.feed(event)
                 events.append(event)
             assembled = assemble(events)
         except _StreamAssemblyError as exc:
@@ -1434,6 +1776,28 @@ def _safe_request(json_data: dict[str, pydantic.JsonValue]) -> pydantic.JsonValu
 def _model_name(json_data: dict[str, pydantic.JsonValue]) -> str | None:
     model = json_data.get("model")
     return model if isinstance(model, str) else None
+
+
+# A host's route may name each call with this header; the budget keys its journal by it.
+_CALL_ID_HEADER: Final = "x-bet-eval-call-id"
+
+
+def _host_call_id(headers: Mapping[str, str]) -> str | None:
+    """The host's own call id from ``headers``, when it is a token of at most 128
+    letters, digits, ``-``, ``_``, ``.`` or ``:`` (the rule usage.jsonl applies)."""
+    for key, value in headers.items():
+        if (
+            key.lower() == _CALL_ID_HEADER
+            and 0 < len(value) <= 128
+            and all(c.isalnum() or c in "-_.:" for c in value)
+        ):
+            return value
+    return None
+
+
+def _declared_bare_name(model: str | None) -> str | None:
+    """A declared model's name without its provider prefix, as budget profiles key it."""
+    return None if model is None else model.split("/", 1)[-1]
 
 
 def _normalize_anthropic(body: dict[str, pydantic.JsonValue]) -> None:

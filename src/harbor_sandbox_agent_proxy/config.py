@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .budget import ShadowBudgetProposal, TokenBudgetConfig
 
 
 class RelayConfig(BaseModel):
@@ -51,6 +60,36 @@ class RelayConfig(BaseModel):
     # conversation. "usage" keeps neither: each call appends one line of token usage to
     # sandbox-agent-proxy/usage.jsonl, and the verifier's conversation is refused.
     record: Literal["full", "usage"] = "full"
+    # An optional per-trial token budget for the agent's model calls (`budget.py`). Both
+    # wrappers must carry the same one; absent, nothing is accounted and nothing changes.
+    # `enforce: false` only observes (`budget_shadow.py`); its policy may then be invalid.
+    token_budget: TokenBudgetConfig | ShadowBudgetProposal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     conversation_path: PurePosixPath = PurePosixPath(
         "/tests/sandbox-agent-proxy/conversation.json"
     )
+
+    @field_validator("token_budget", mode="before")
+    @classmethod
+    def budget_policy(cls, value: object) -> object:
+        """A valid budget, or, with ``enforce: false``, any proposal the shadow observes."""
+        if value is None or isinstance(value, TokenBudgetConfig | ShadowBudgetProposal):
+            return value
+        try:
+            return TokenBudgetConfig.model_validate(value)
+        except ValidationError:
+            if isinstance(value, dict) and value.get("enforce") is False:
+                return ShadowBudgetProposal.model_validate(value)
+            raise
+
+    @model_validator(mode="after")
+    def budget_models(self) -> Self:
+        budget = self.token_budget
+        if isinstance(budget, TokenBudgetConfig) and budget.enforce:
+            routed = {model.split("/", 1)[-1] for model in self.declared_models}
+            if routed != set(budget.output_ceiling):
+                raise ValueError(
+                    "budget profiles must cover every routed declared model"
+                )
+        return self

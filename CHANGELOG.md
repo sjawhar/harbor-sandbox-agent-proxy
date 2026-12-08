@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- An optional `token_budget` in the relay config limits the tokens the agent's model calls may use in one trial (rule `harbor-growth/1`). No budget is set by default, and without one nothing changes.
+  - Before each upstream attempt the whole request is reserved: every forwarded JSON byte as an input token, plus the route's declared injection bound, and the request's output limit as output. An attempt is sent only while the spend, the in-flight reservations and its own fit the limit.
+  - Each attempt is charged the prompt, output and iteration tokens the provider reported, less a measured prompt prefix when its profile allows credit; an unreported count is charged at its reservation. Charges commit in admission order. The verifier's calls are measured but never charged.
+  - Once the limit is reached, or a request cannot fit, later agent calls are refused with a provider error whose message ends with ` [hsap-budget-code:<code>]`. Request shapes whose cost cannot be bounded (images, files, audio, server-held conversation state) are refused the same way. usage.jsonl's `refused` lists the budget's codes too.
+  - Every admission, settlement and commit is fsynced to `sandbox-agent-proxy/budget.jsonl`. `budget.read_budget` replays the journal, and `budget.classify_ending` classifies a finished trial while keeping its grade. The journal and snapshot count toward `max_recorded_bytes`.
+  - `"enforce": false` is a shadow: calls are forwarded and recorded exactly as with no budget, and each call it would have refused is a `would_refuse` event in `sandbox-agent-proxy/budget-shadow.jsonl`. A background writer behind a bounded queue keeps storage off the request path.
+  - A task's `[metadata.sandbox_agent_proxy]` can require an enforcing budget with an exact limit (`token_budget_required`, `token_budget_limit`).
+
 ## 0.2.0
 
 - `record` (default `full`) chooses what the relay keeps. No earlier release had usage mode.
