@@ -830,3 +830,39 @@ async def test_a_turn_end_cancelled_while_it_writes_a_tools_error_leaves_it_for_
         and event.error is not None
     ]
     assert errors == ["the trial ended before the tool returned"]
+
+
+async def test_a_late_tool_result_waiting_on_a_cancelled_turn_end_is_its_last_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of the turn is cancelled while it writes a running tool's error and the
+    tool's result waits for it: the turn end puts the tool back, the result takes it
+    again, and close writes no error after it."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    sink = _GatedErrorSink()
+
+    async with _opened(
+        monkeypatch,
+        require_proposal=False,
+        tool=_blocking(entered, release),
+        sink=sink,
+    ) as harness:
+        running = asyncio.create_task(harness.call())
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        ending = asyncio.create_task(harness.relay.end_agent_phase())
+        for _ in range(20):
+            await asyncio.sleep(0)  # the turn end now waits on the tool's error write
+        release.set()
+        for _ in range(20):
+            await asyncio.sleep(0)  # the tool's result now waits for the lock
+        ending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ending
+        assert await running == "pong: hello"
+        sink.gate.set()
+        outcome = await harness.relay.close()
+
+    [returned] = sink.events
+    assert isinstance(returned, inspect_ai.event.ToolEvent)
+    assert returned.error is None and returned.result == "pong: hello"
+    assert outcome.events == [returned]

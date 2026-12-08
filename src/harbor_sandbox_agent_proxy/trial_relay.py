@@ -101,6 +101,9 @@ class TrialRelay:
     # Held while the relay writes the errors of what a turn or the trial ended with; a
     # late completion of one of them waits for it, so it is written last.
     _completing: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    # The task ``close`` writes the trial-end errors in, held so a cancelled ``close``
+    # leaves it running to the end.
+    _final_writes: asyncio.Future[None] | None = None
     # Each event kept in ``events``, by uuid: its index there.
     _event_index: dict[str, int] = dataclasses.field(default_factory=dict)
     # The agent's proposed tool calls no request has answered yet.
@@ -258,7 +261,9 @@ class TrialRelay:
 
         Whatever is still pending then (a call the forwarder started whose record never
         came, a proposed tool call, a served tool) is completed as an errored event the
-        sink records; such a call is counted in ``unanswered_calls``."""
+        sink records; such a call is counted in ``unanswered_calls``. Those writes run
+        as a task of their own, shielded: when ``close`` is cancelled, the cancellation
+        propagates at once and the writes still finish."""
         task, self._proxy_task = self._proxy_task, None
         stop, self._proxy_stop = self._proxy_stop, None
         if stop is not None:
@@ -280,7 +285,8 @@ class TrialRelay:
                     "phase": self.phase,
                     "error": repr(error),
                 }
-        await self._complete_pending(_TRIAL_ENDED)
+        self._final_writes = asyncio.ensure_future(self._complete_pending(_TRIAL_ENDED))
+        await asyncio.shield(self._final_writes)
         return self._outcome()
 
     async def _complete_pending(self, ended: _Ending) -> None:

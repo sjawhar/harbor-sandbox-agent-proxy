@@ -930,6 +930,63 @@ async def test_a_turn_end_cancelled_while_it_writes_a_calls_error_leaves_it_for_
     assert [event.uuid for event in outcome.events] == ["A", "B", "C"]
 
 
+async def test_a_late_answer_waiting_on_a_cancelled_turn_end_is_the_calls_last_revision() -> (
+    None
+):
+    """The end of the turn is cancelled while it writes A's error and A's answer waits
+    for it: the turn end puts A back, the answer takes it again, and close neither
+    errors A nor counts it; only B, never reached, is completed by close."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.started(_started(uuid="B"))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on A's error write
+    answering = asyncio.create_task(relay_instance.record(_answered("A")))
+    await _settle()  # A's answer now waits for the turn end's lock
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    await answering
+    sink.gate.set()
+    outcome = await relay_instance.close()
+
+    assert _revisions(sink.events, "A") == [None]
+    assert _revisions(sink.events, "B") == [
+        "the trial ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
+    assert [getattr(event, "error") for event in outcome.events] == [
+        None,
+        "the trial ended before the gateway answered",
+    ]
+
+
+async def test_a_cancelled_close_still_finishes_writing_what_it_completes() -> None:
+    """``close`` is cancelled while it writes the first call's error; the cancellation
+    reaches its caller at once, and every call it completes is still written."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    for uuid in ("A", "B"):
+        await relay_instance.started(_started(uuid=uuid))
+
+    closing = asyncio.create_task(relay_instance.close())
+    await _settle()  # close now waits on A's error write
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    sink.gate.set()
+    await _settle()
+
+    for uuid in ("A", "B"):
+        assert _revisions(sink.events, uuid) == [
+            "the trial ended before the gateway answered"
+        ]
+
+
 async def test_the_end_of_the_agents_turn_leaves_the_verifiers_calls_in_flight() -> (
     None
 ):
