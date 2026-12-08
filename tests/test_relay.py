@@ -61,6 +61,7 @@ import pathlib
 import re
 from typing import TYPE_CHECKING, Literal, override
 
+import anyio
 import httpx
 import pydantic
 import pytest
@@ -524,6 +525,62 @@ async def test_a_started_callback_that_fails_raises_before_anything_is_sent() ->
     assert answer == {"ok": True}
     assert len(recorder.requests) == 1
     assert [call.uuid for call in recorded] == [announced[1].uuid]
+
+
+async def test_a_started_call_that_raises_or_is_cancelled_before_its_record_is_abandoned() -> (
+    None
+):
+    """After the forwarder started a call, an error that is not the gateway's or a
+    cancellation before the call's record reaches the ``abandoned`` callback with the
+    started call and the error, shielded from the cancellation, and then propagates. A
+    call that reaches its record is never abandoned."""
+    abandoned: list[tuple[str, str]] = []
+    announced: list[relay.RelayCallStarted] = []
+    mode: dict[str, object] = {"value": "answer"}
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        if mode["value"] == "raise":
+            raise RuntimeError("not a transport error")
+        scope = mode.get("scope")
+        if isinstance(scope, anyio.CancelScope):
+            scope.cancel()
+            await anyio.sleep(1)
+        return httpx.Response(200, json={"content": []})
+
+    async def record(call: relay.RelayCall) -> None:
+        del call
+
+    async def started(call: relay.RelayCallStarted) -> None:
+        announced.append(call)
+
+    async def abandon(call: relay.RelayCallStarted, error: BaseException) -> None:
+        await anyio.sleep(0)  # a checkpoint a cancelled scope raises at, unshielded
+        abandoned.append((call.uuid, type(error).__name__))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay.relay_methods(
+            lambda: ("agent", _policy()),
+            _route(_Token()),
+            record=record,
+            started=started,
+            abandoned=abandon,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": _CALLER_KEY}
+        _ = await generate({"model": "m"}, key)
+        mode["value"] = "raise"
+        with pytest.raises(RuntimeError, match="not a transport error"):
+            await generate({"model": "m"}, key)
+        mode["value"] = "cancel"
+        with anyio.CancelScope() as scope:
+            mode["scope"] = scope
+            await generate({"model": "m"}, key)
+
+    assert scope.cancelled_caught
+    assert abandoned == [
+        (announced[1].uuid, "RuntimeError"),
+        (announced[2].uuid, "CancelledError"),
+    ]
 
 
 # --- streaming --------------------------------------------------------------------------

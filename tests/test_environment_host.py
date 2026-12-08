@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import datetime
 from collections.abc import Collection, Sequence
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, cast
 
+import anyio
 import harbor.environments.base as harbor_environment_base
 import harbor.models.agent.context as agent_context
 import inspect_ai.event
@@ -467,6 +470,142 @@ async def test_a_long_output_keeps_its_start_and_its_end(
     assert done.output == "a" * 2000 + "… [2000 characters omitted] …" + "b" * 2000
 
 
+async def test_a_protected_value_across_the_cut_is_redacted_before_it_is_shortened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A protected value the 2,000-character head or tail would cut through leaves no
+    part of itself: stdout's straddles the head's end, stderr's the tail's start."""
+    environment = _host_environment(tmp_path)
+    _answering(
+        monkeypatch,
+        harbor_environment_base.ExecResult(
+            stdout="a" * 1997 + "s3cr3t" + "x" * 5000,
+            stderr="x" * 5000 + "s3cr3t" + "b" * 1997,
+            return_code=0,
+        ),
+    )
+
+    await environment.exec("printenv")
+
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.output is not None
+    for part in ("s3", "3c", "cr", "r3", "3t"):
+        assert part not in done.output
+    stderr, stdout = done.output.split("\n\n")
+    assert stdout.startswith("a" * 1997 + "[RE")
+    assert stderr.endswith("ED]" + "b" * 1997)
+
+
+async def test_a_protected_value_across_the_cut_of_an_error_is_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _host_environment(tmp_path)
+    prefix = "RuntimeError: "
+
+    async def exec(
+        command: str, **kwargs: object
+    ) -> harbor_environment_base.ExecResult:
+        del command, kwargs
+        raise RuntimeError("a" * (1997 - len(prefix)) + "s3cr3t" + "x" * 5000)
+
+    monkeypatch.setattr(_inner(), "exec", exec)
+
+    with pytest.raises(RuntimeError):
+        await environment.exec("fail")
+
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.output is not None and done.output.startswith(prefix)
+    for part in ("s3", "3c", "cr", "r3", "3t"):
+        assert part not in done.output
+
+
+async def test_a_cancelled_command_completes_its_event_before_the_cancellation_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _host_environment(tmp_path)
+    entered = asyncio.Event()
+
+    async def exec(
+        command: str, **kwargs: object
+    ) -> harbor_environment_base.ExecResult:
+        del command, kwargs
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the command never ends")
+
+    monkeypatch.setattr(_inner(), "exec", exec)
+    running = asyncio.create_task(environment.exec("sleep infinity"))
+    await asyncio.wait_for(entered.wait(), timeout=30)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    [pending] = _sandbox_events(Host.event_sink.pending)
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.uuid == pending.uuid and done.pending is None
+    assert done.result == -1 and done.output == "CancelledError: "
+
+
+@dataclasses.dataclass
+class _CheckpointSink(RecordingSink):
+    """A sink that yields to the event loop before it keeps a completed event, as one
+    that writes to a file or a socket does."""
+
+    async def record(self, event: object) -> None:
+        await anyio.sleep(0)
+        await super().record(event)
+
+
+async def test_a_cancelled_scope_still_records_the_commands_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside a cancelled scope every later checkpoint raises again; the completion is
+    recorded shielded from it."""
+    environment = _host_environment(tmp_path)
+    Host.event_sink = _CheckpointSink([])
+    with anyio.CancelScope() as scope:
+
+        async def exec(
+            command: str, **kwargs: object
+        ) -> harbor_environment_base.ExecResult:
+            del command, kwargs
+            scope.cancel()
+            await anyio.sleep(1)
+            raise AssertionError("the scope was cancelled")
+
+        monkeypatch.setattr(_inner(), "exec", exec)
+        await environment.exec("sleep 1")
+
+    assert scope.cancelled_caught
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.pending is None and done.result == -1
+
+
+async def test_the_outcome_orders_sandbox_events_among_the_relays_by_start(
+    tmp_path: Path,
+) -> None:
+    environment = _host_environment(tmp_path)
+    now = datetime.datetime.now(datetime.UTC)
+    early, late = (
+        inspect_ai.event.InfoEvent(data=name, timestamp=at)
+        for name, at in (
+            ("early", now - datetime.timedelta(hours=1)),
+            ("late", now + datetime.timedelta(hours=1)),
+        )
+    )
+    relay = ClosingRelay(
+        [], dataclasses.replace(_empty_relay_outcome(), events=[late, early])
+    )
+    environment.attach_relay(relay)
+    await environment.exec("true")
+
+    await environment.stop(delete=True)
+
+    [closed] = Host.event_sink.outcomes
+    assert [event.event for event in closed.events] == ["info", "sandbox", "info"]
+    assert closed.events[0] is early and closed.events[2] is late
+
+
 async def test_a_command_that_raises_completes_its_event_with_the_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,7 +625,7 @@ async def test_a_command_that_raises_completes_its_event_with_the_error(
     [pending] = _sandbox_events(Host.event_sink.pending)
     [done] = _sandbox_events(Host.event_sink.records)
     assert done.uuid == pending.uuid and done.pending is None
-    assert done.result is None
+    assert done.result == -1
     assert done.output == "TimeoutError: sleep 100 timed out holding [REDACTED]"
 
 

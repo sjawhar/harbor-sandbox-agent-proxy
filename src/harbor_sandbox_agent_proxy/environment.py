@@ -50,10 +50,15 @@ logger = logging.getLogger(__name__)
 # half, so both what it started with and how it ended are there.
 _OUTPUT_DISPLAY_CHARS: Final = 4000
 
+# The exit code a sandbox event records for a command that raised or was cancelled, so
+# no reader takes it for one that exited: no process exits with a negative code.
+FAILED_EXEC_RESULT: Final = -1
+
 
 def _display(text: str) -> str:
     """``text``, or its first and last ``_OUTPUT_DISPLAY_CHARS / 2`` characters with the
-    count of those between."""
+    count of those between. It is given redacted text: a protected value the cut went
+    through would otherwise leave part of itself."""
     if len(text) <= _OUTPUT_DISPLAY_CHARS:
         return text
     half = _OUTPUT_DISPLAY_CHARS // 2
@@ -61,12 +66,12 @@ def _display(text: str) -> str:
     return f"{text[:half]}… [{omitted} characters omitted] …{text[-half:]}"
 
 
-def _exec_output(result: ExecResult) -> str | None:
+def _exec_output(result: ExecResult, redacted: Callable[[str], str]) -> str | None:
     """A command's output as Inspect's sandbox events show it: stderr, a blank line and
-    stdout when it wrote to stderr, else stdout; each part shortened (``_display``)."""
-    stdout = _display(result.stdout or "")
+    stdout when it wrote to stderr, else stdout; each part redacted, then shortened."""
+    stdout = _display(redacted(result.stdout or ""))
     if result.stderr:
-        return f"{_display(result.stderr)}\n\n{stdout}"
+        return f"{_display(redacted(result.stderr))}\n\n{stdout}"
     return stdout or None
 
 
@@ -612,11 +617,12 @@ class RelayEnvironment(BaseEnvironment):
         completion: Callable[[T], dict[str, object]],
     ) -> T:
         """Run a sandbox operation Harbor asked for, passing ``pending`` to the sink first
-        and its completion (``completion``'s fields of the result, or the error) after.
+        and its completion (``completion``'s fields of the result, its text already
+        redacted, or the error) after.
 
-        Every value ``_recorded_secrets`` names is redacted from the event's text. A
-        failure or a cancellation completes the event with the error as its output, then
-        propagates."""
+        A failure or a cancellation completes the event with the error, redacted and
+        then shortened, as its output, and an exec's with ``FAILED_EXEC_RESULT`` as its
+        exit code, shielded from the cancellation; then it propagates."""
         sink = await self.open_sink()
         await sink.started(pending)
         try:
@@ -624,16 +630,13 @@ class RelayEnvironment(BaseEnvironment):
         except BaseException as error:
             failed = _completed(
                 pending,
-                output=self._redacted(_display(f"{type(error).__name__}: {error}")),
+                result=FAILED_EXEC_RESULT if pending.action == "exec" else None,
+                output=_display(self._redacted(f"{type(error).__name__}: {error}")),
             )
             with anyio.CancelScope(shield=True):
                 await self._record_sandbox_event(sink, failed)
             raise
-        fields = completion(value)
-        output = fields.get("output")
-        if isinstance(output, str):
-            fields["output"] = self._redacted(output)
-        await self._record_sandbox_event(sink, _completed(pending, **fields))
+        await self._record_sandbox_event(sink, _completed(pending, **completion(value)))
         return value
 
     async def _record_sandbox_event(
@@ -974,7 +977,7 @@ class RelayEnvironment(BaseEnvironment):
             ),
             lambda result: {
                 "result": result.return_code,
-                "output": _exec_output(result),
+                "output": _exec_output(result, self._redacted),
             },
         )
 

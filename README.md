@@ -70,13 +70,14 @@ to `sandbox-agent-proxy/usage.jsonl`:
 
 * A model call's line holds `call_id` and `call_id_source` (`header` when the call's
   `x-bet-eval-call-id` upstream header, which a host's route can set, is a token of at
-  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`), `dialect`,
+  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`, and the id is the
+  call's uuid, which its model events carry), `dialect`,
   `trial`, `phase`, `ts_request`, `ts_response`, `model` (null unless a declaration
   names it), `status`, `refused`, the four token counts `input_tokens`,
   `output_tokens`, `cache_write_tokens` and `cache_read_tokens`, and `request_bytes`,
   `response_bytes` and `recorded_bytes`. A count the provider did not report as a
   non-negative integer is null, and so is every count of a call with no usable usage.
-* A refused tool call's line holds `call_id`, `call_id_source`, `trial`, `phase`,
+* A refused tool call's line holds `call_id` (its event's uuid), `call_id_source`, `trial`, `phase`,
   `kind` (`tool_refused`), `tool` (null unless a bridged server serves it) and
   `refused`.
 * `refused` is null or one of the closed codes `unauthenticated`,
@@ -195,36 +196,42 @@ no `call`. Its completed `ModelEvent` has the same `uuid`, which is also the cal
 `RelayCall.uuid`, and names the call's `retries` (`RelayCall.attempts` less one). A call
 refused before forwarding (a wrong key, an undeclared model, a cap) is never started: its
 errored event arrives alone, as does the errored event of a call whose request does not
-convert. A call the gateway has not answered when the trial ends is completed as an
-errored event (`error` "the trial ended before the gateway answered") and counted in the
-outcome's `unanswered_calls`.
+convert. A started call that gets no answer is completed as an errored event as soon as
+that is known, and counted in the outcome's `unanswered_calls`: its `error` says its
+handler raised or was cancelled, that the agent's turn ended with it in flight, or that
+the trial ended. An agent call the end of its turn completed that is answered after all
+is completed again by its answer, under the same uuid, and no longer counted.
 
 Each tool call an answered agent call proposes reaches `started` as a pending
 `ToolEvent` (the call's id, function and arguments) when that call is recorded, timed
 where it ended. The agent's next request that carries the call's result completes it,
 as that request starts, with the result, the tool message's error and the time the
 agent took (`working_time`). A bridged tool the agent calls in its turn is a pending
-`ToolEvent` while it runs, completed with its result or error and the time it ran; its
-relay metadata names the phase and the bridged server. When an answered call proposed
+`ToolEvent` while it runs, completed with its result, or an `unknown` error when it
+raises or a `cancelled` one when it is cancelled, and the time it ran; its relay
+metadata names the phase and the bridged server. When an answered call proposed
 that served call (under a name the tool is known by, with the same arguments), the
 served call completes the proposal's event, so the tool call is one event under the
 proposal's id. A bridged tool refused outside the agent's turn is one completed event
 with a `permission` error. A proposed call no request answers, and a tool still running,
-when the trial ends are completed as errors. The verifier's own tool calls are not
+when the agent's turn ends are completed as errors then; a tool that returns later
+completes its event again with its result. The verifier's own tool calls are not
 tracked.
 
 Each command Harbor runs in the sandbox through `RelayEnvironment.exec`, and each file
 it moves with `upload_file` or `download_file`, is a pending `SandboxEvent` (`exec` with
 the command and its cwd, user and timeout, never its environment; `write_file` or
 `read_file` with the path, never the content), completed with the exit code and output,
-or the error. The output keeps the first and last 2,000 characters of stderr and
-stdout, and every protected value and caller key is redacted from the command, path and
-output. The relay's own staging and proxy work is not recorded. In full mode the
+or with the error and, for a command, the exit code -1 when it raises or is cancelled.
+Every protected value and caller key is redacted from the command, the path and the
+whole of stderr and stdout, and only then is each kept to its first and last 2,000
+characters. The relay's own staging and proxy work is not recorded. In full mode the
 outcome's `events` also hold the trial's sandbox events, ordered by start.
 
 A host that builds the handlers itself with `relay_methods` passes `started` to receive
 a `RelayCallStarted` for each call before its request is sent, with the uuid its
-`RelayCall` later carries.
+`RelayCall` later carries, and `abandoned` to receive a started call whose handler
+raised or was cancelled before its record, with that error.
 
 ## Development
 

@@ -66,7 +66,7 @@ UNANSWERED_ERROR: Final = "the trial ended before the gateway answered"
 
 # The error of a proposed tool call's event when no request answered it before the
 # trial ended.
-_UNANSWERED_TOOL_CALL: Final = "the trial ended before the agent answered the tool call"
+UNANSWERED_TOOL_CALL: Final = "the trial ended before the agent answered the tool call"
 
 
 class ModelCallConversionError(ValueError):
@@ -239,12 +239,16 @@ async def pending_model_event(
 
 
 async def unanswered_model_event(
-    started: RelayCallStarted, *, at: datetime.datetime
+    started: RelayCallStarted,
+    *,
+    at: datetime.datetime,
+    error: str = UNANSWERED_ERROR,
 ) -> inspect_ai.event.ModelEvent:
-    """The completed ``ModelEvent`` of a started call the gateway had not answered when
-    the trial ended at ``at``: the pending event's request side (empty when its request
-    does not convert), empty ``choices``, ``error`` ``UNANSWERED_ERROR``, and a
-    ``call`` that holds the forwarded body, no response and ``error`` true."""
+    """The completed ``ModelEvent`` of a started call the gateway had not answered by
+    ``at``: the pending event's request side (empty when its request does not convert),
+    empty ``choices``, ``error`` (why it has no answer; by default, that the trial
+    ended), and a ``call`` that holds the forwarded body, no response and ``error``
+    true."""
     try:
         request = await _convert_request(started)
     except _REQUEST_CONVERSION_ERRORS:
@@ -259,9 +263,9 @@ async def unanswered_model_event(
         tool_choice=request.tool_choice,
         config=request.config,
         output=inspect_ai.model.ModelOutput(
-            model=started.model or "", choices=[], error=UNANSWERED_ERROR
+            model=started.model or "", choices=[], error=error
         ),
-        error=UNANSWERED_ERROR,
+        error=error,
         call=model_call,
         metadata={RELAY_METADATA_KEY: {"phase": started.phase}},
         timestamp=started.ts_request,
@@ -398,17 +402,17 @@ class ToolCallTracker:
                 return pending
         return None
 
-    def close(self, *, at: datetime.datetime) -> list[inspect_ai.event.ToolEvent]:
-        """The errored completion of each call still pending when the trial ended at
-        ``at``; none is pending after."""
+    def close(
+        self, *, at: datetime.datetime, reason: str = UNANSWERED_TOOL_CALL
+    ) -> list[inspect_ai.event.ToolEvent]:
+        """The errored completion, naming ``reason``, of each call still pending when
+        the agent stopped answering at ``at``; none is pending after."""
         pending, self._pending = self._pending, {}
         return [
             event.model_copy(
                 update={
                     "pending": None,
-                    "error": inspect_ai.tool.ToolCallError(
-                        "unknown", _UNANSWERED_TOOL_CALL
-                    ),
+                    "error": inspect_ai.tool.ToolCallError("unknown", reason),
                     "completed": at,
                     "working_time": (at - event.timestamp).total_seconds(),
                 }

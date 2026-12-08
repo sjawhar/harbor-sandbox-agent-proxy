@@ -148,6 +148,7 @@ __all__ = [
     "PROVIDER_ERROR_KEY",
     "GenerateMethod",
     "PolicyGetter",
+    "RecordAbandoned",
     "RecordCall",
     "RecordStarted",
     "RecordedByteCapReceipt",
@@ -561,6 +562,10 @@ type RecordCall = Callable[[RelayCall], Awaitable[None]]
 # Receives each call the relay is about to forward, before the gateway sees it.
 type RecordStarted = Callable[[RelayCallStarted], Awaitable[None]]
 
+# Receives a started call that ended without a record (an error that is not the
+# gateway's, or a cancellation), with that error, before it propagates.
+type RecordAbandoned = Callable[[RelayCallStarted, BaseException], Awaitable[None]]
+
 # The current phase and its policy, read on every call, so a phase swap needs no restart.
 type PolicyGetter = Callable[[], tuple[RelayPhase, RelayPolicy]]
 
@@ -596,6 +601,7 @@ class _Forwarder:
     client: httpx.AsyncClient
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None
     started: RecordStarted | None = None
+    abandoned: RecordAbandoned | None = None
     usage: dict[RelayPhase, _PhaseUsage] = dataclasses.field(
         default_factory=lambda: {"agent": _PhaseUsage(), "verifier": _PhaseUsage()}
     )
@@ -626,9 +632,11 @@ def relay_methods(
     client: httpx.AsyncClient,
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None = None,
     started: RecordStarted | None = None,
+    abandoned: RecordAbandoned | None = None,
 ) -> dict[str, GenerateMethod]:
-    """Build the four handlers, optionally reporting one recorded-cap receipt per phase
-    and each call they are about to forward (``started``)."""
+    """Build the four handlers, optionally reporting one recorded-cap receipt per phase,
+    each call they are about to forward (``started``) and each started call that ends
+    without a record (``abandoned``)."""
     forwarder = _Forwarder(
         policy=policy,
         route=route,
@@ -636,6 +644,7 @@ def relay_methods(
         client=client,
         record_terminal_receipt=record_terminal_receipt,
         started=started,
+        abandoned=abandoned,
     )
     endpoints = (
         _Endpoint(
@@ -793,35 +802,10 @@ class _Call:
                 stripped=stripped,
             )
 
-        # 5) Announce the call, then forward it with bounded retries. A transport/timeout
-        #    failure maps to 502/504. A ``started`` callback that fails raises out of the
-        #    handler before anything is sent, as a ``record`` that fails does.
+        # 5) Announce the call, then forward it with bounded retries (``_send``).
         recorded = False
         try:
-            if self._forwarder.started is not None:
-                await self._forwarder.started(
-                    RelayCallStarted(
-                        uuid=self._uuid,
-                        phase=self._phase,
-                        ts_request=self._ts_request,
-                        method=method,
-                        provider=self._endpoint.provider.value,
-                        dialect=self._endpoint.dialect,
-                        model=self._model,
-                        request=body,
-                        headers=recorded_headers,
-                    )
-                )
-            answer = await _send_with_retries(
-                method,
-                self._forwarder.client,
-                url,
-                body,
-                headers,
-                self._endpoint,
-                max_attempts=self._policy.max_attempts,
-                detail=self._policy.usage_detail,
-            )
+            answer = await self._send(url, body, headers, recorded_headers)
             status, resp_body = answer.status, answer.body
             response_headers = _recorded_response_headers(
                 answer.headers, self._policy.recorded_response_headers
@@ -856,6 +840,52 @@ class _Call:
         finally:
             if not recorded:
                 self._release_reservation(reservation_bytes)
+
+    async def _send(
+        self,
+        url: str,
+        body: dict[str, pydantic.JsonValue],
+        headers: dict[str, str],
+        recorded_headers: dict[str, str],
+    ) -> _Answer:
+        """Announce the call to ``started``, then forward it with bounded retries; a
+        transport/timeout failure maps to 502/504.
+
+        A ``started`` callback that fails raises out of the handler before anything is
+        sent, as a ``record`` that fails does. Any other error, or a cancellation, after
+        the call was started is passed to ``abandoned`` with the started call, shielded,
+        and then propagates: the call has no record."""
+        announced: RelayCallStarted | None = None
+        if self._forwarder.started is not None:
+            announced = RelayCallStarted(
+                uuid=self._uuid,
+                phase=self._phase,
+                ts_request=self._ts_request,
+                method=self._endpoint.method,
+                provider=self._endpoint.provider.value,
+                dialect=self._endpoint.dialect,
+                model=self._model,
+                request=body,
+                headers=recorded_headers,
+            )
+            await self._forwarder.started(announced)
+        try:
+            return await _send_with_retries(
+                self._endpoint.method,
+                self._forwarder.client,
+                url,
+                body,
+                headers,
+                self._endpoint,
+                max_attempts=self._policy.max_attempts,
+                detail=self._policy.usage_detail,
+            )
+        except BaseException as error:
+            abandoned = self._forwarder.abandoned
+            if announced is not None and abandoned is not None:
+                with anyio.CancelScope(shield=True):
+                    await abandoned(announced, error)
+            raise
 
     async def _refuse(
         self,

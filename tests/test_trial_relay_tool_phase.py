@@ -621,41 +621,79 @@ async def test_a_served_call_completes_the_pending_proposal_its_model_call_made(
     assert outcome.events == harness.sink_events
 
 
-async def test_a_served_tool_still_running_when_the_trial_ends_is_errored(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The proxy cancels a tool still running when it stops; closing the relay completes
-    the tool's pending event as an error."""
-    entered = asyncio.Event()
+def _blocking(
+    entered: asyncio.Event, release: asyncio.Event
+) -> Callable[[list[str]], inspect_ai.tool.Tool]:
+    """A ping tool that answers only once ``release`` is set, setting ``entered`` when it
+    starts."""
 
     @inspect_ai.tool.tool(name=_TOOL)
-    def hanging(ran: list[str]) -> inspect_ai.tool.Tool:
-        del ran
-
+    def blocking(ran: list[str]) -> inspect_ai.tool.Tool:
         async def execute(text: str) -> str:
-            """Never answer a ping.
+            """Answer a ping once released.
 
             Args:
-                text: The text that is never echoed.
+                text: The text to echo back.
             """
             entered.set()
-            await asyncio.Event().wait()
-            return text
+            await release.wait()
+            ran.append(text)
+            return f"pong: {text}"
 
         return execute
 
-    async with _opened(monkeypatch, require_proposal=False, tool=hanging) as harness:
+    return blocking
+
+
+async def test_a_served_tool_cancelled_while_it_runs_is_completed_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A served tool the agent's call cancels completes its pending event then, as
+    cancelled, not when the relay closes."""
+    entered = asyncio.Event()
+    tool = _blocking(entered, asyncio.Event())
+
+    async with _opened(monkeypatch, require_proposal=False, tool=tool) as harness:
         running = asyncio.create_task(harness.call())
         await asyncio.wait_for(entered.wait(), timeout=30)
         running.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await running
+        completed_before_close = list(harness.sink_events)
         outcome = await harness.relay.close()
 
     [pending] = harness.sink.pending
-    [errored] = harness.sink_events
+    [cancelled] = completed_before_close
+    assert harness.sink_events == [cancelled]
+    assert isinstance(cancelled, inspect_ai.event.ToolEvent)
+    assert cancelled.uuid == pending.uuid and cancelled.pending is None
+    assert cancelled.error is not None and cancelled.error.type == "cancelled"
+    assert cancelled.error.message == "the tool call was cancelled before it returned"
+    assert outcome.events == [cancelled]
+
+
+async def test_a_served_tool_running_when_the_agents_turn_ends_is_completed_then(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool still running when the agent's turn ends is completed as an error then;
+    if it returns later, its result completes it again under the same uuid."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    tool = _blocking(entered, release)
+
+    async with _opened(monkeypatch, require_proposal=False, tool=tool) as harness:
+        running = asyncio.create_task(harness.call())
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        await harness.relay.end_agent_phase()
+        at_turn_end = list(harness.sink_events)
+        release.set()
+        assert await running == "pong: hello"
+
+    [pending] = harness.sink.pending
+    [errored] = at_turn_end
     assert isinstance(errored, inspect_ai.event.ToolEvent)
-    assert errored.uuid == pending.uuid and errored.pending is None
-    assert errored.error is not None
-    assert errored.error.message == "the trial ended before the tool returned"
-    assert outcome.events == [errored]
+    assert errored.uuid == pending.uuid and errored.error is not None
+    assert errored.error.message == "the agent's turn ended before the tool returned"
+    [_, returned] = harness.sink_events
+    assert isinstance(returned, inspect_ai.event.ToolEvent)
+    assert returned.uuid == pending.uuid and returned.error is None
+    assert returned.result == "pong: hello"
