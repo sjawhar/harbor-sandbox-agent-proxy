@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - **Breaking:** `EventSink` gains a required `started(event)` method, which receives each pending event; `record` completes it later under the same `uuid`. A sink written for 0.2.0 must add it, a no-op being enough. The default `JsonOutcomeSink` ignores pending events.
 - Each model call the relay forwards reaches the sink twice: before the gateway sees it, as a pending `ModelEvent` (`pending` true, the request's input, tools, tool choice and config, empty `choices`, no `call`); and when it is answered, as its completed `ModelEvent` with the same `uuid`, which replaces the pending one. A call refused before forwarding is never started, and the errored event of a call whose request does not convert arrives alone. Both record modes send pending events to the sink.
