@@ -395,7 +395,9 @@ def _completed_events_and_served_tool(payload: Any, dialect: str) -> Any:
     agent ran through the bridged server: completed under the proposal's id and timed by
     the served call. Return that tool event."""
     events = payload["events"]
-    assert [event["pending"] for event in events] == [None] * len(events)
+    # A completed event's ``pending`` is null; the refusal of a tool outside the agent's
+    # turn, completed when it is made, has always said false.
+    assert not any(event["pending"] for event in events)
     assert [call["uuid"] for call in payload["calls"]] == [
         event["uuid"] for event in events if event["event"] == "model"
     ]
@@ -439,7 +441,7 @@ def _check_live_events(rows: Any, served: Any) -> None:
         ("model", None),
         ("model", True),
         ("model", None),
-        ("tool", None),
+        ("tool", False),  # the verifier's refused tool call, completed when made
     ]
     models = [row for row in calls if row["event"] == "model"]
     assert [row["uuid"] for row in models[::2]] == [row["uuid"] for row in models[1::2]]
