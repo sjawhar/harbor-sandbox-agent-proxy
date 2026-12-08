@@ -31,6 +31,7 @@ import pydantic
 from inspect_ai.agent import BridgedToolsSpec
 
 from . import model_events
+from .budget import TrialBudget
 from .config import RelayConfig
 from .connection import AgentConnection, served_connection_env
 from .conversation import BridgeConversationSelector
@@ -80,6 +81,7 @@ class TrialRelay:
     verifier_conversation: dict[str, pydantic.JsonValue] | None = None
     refusal_reason: str | None = None
     record_error: Exception | None = None
+    budget: TrialBudget | None = dataclasses.field(default=None, init=False)
     _answered_agent_calls: int = 0
     _counts: dict[str, int] = dataclasses.field(
         default_factory=lambda: {
@@ -107,6 +109,9 @@ class TrialRelay:
     )
     _checked_conversation: list[inspect_ai.model.ChatMessage] | None = None
     _proxy_task: asyncio.Task[None] | None = None
+    _close_task: asyncio.Task[RelayOutcome] | None = dataclasses.field(
+        default=None, init=False
+    )
     _proxy_stop: asyncio.Event | None = None
     _proxy_exit: dict[str, object] | None = None
     _bridged_tools: tuple[BridgedToolsSpec, ...] = ()
@@ -116,6 +121,17 @@ class TrialRelay:
         if self.port is None:
             self.port = self.config.port
         self._caller_keys.update((self.agent_key, self.verifier_key))
+        if self.config.token_budget is not None:
+            self.budget = TrialBudget(
+                self.config.token_budget,
+                self.trial.directory / "sandbox-agent-proxy",
+                self.trial.name,
+                on_error=self._budget_error,
+            )
+
+    def _budget_error(self, error: Exception) -> None:
+        if self.record_error is None:
+            self.record_error = error
 
     @property
     def caller_keys(self) -> frozenset[str]:
@@ -231,7 +247,23 @@ class TrialRelay:
         self.refusal_reason = None
 
     async def close(self) -> RelayOutcome:
-        """Stop the proxy and return every fact the host-side environment needs."""
+        """Stop the proxy and return every fact the host-side environment needs.
+
+        One independently owned task does the shutdown, and every caller awaits it
+        shielded: a cancelled caller never cancels the shutdown, and a later caller
+        gets the same outcome or failure."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_once())
+        return await asyncio.shield(self._close_task)
+
+    async def _close_once(self) -> RelayOutcome:
+        if self.budget is not None:
+            try:
+                await self.budget.close_out()
+            # Closing the budget never keeps the proxy from stopping; its failure is
+            # the outcome's record_error.
+            except Exception as error:  # noqa: BLE001
+                self._budget_error(error)
         task, self._proxy_task = self._proxy_task, None
         stop, self._proxy_stop = self._proxy_stop, None
         if stop is not None:
@@ -276,6 +308,7 @@ class TrialRelay:
             if self.record_error is not None
             else None,
             terminal_receipts=tuple(self._terminal_receipts.values()),
+            budget=self.budget.record() if self.budget is not None else None,
         )
 
     def current_policy(self) -> tuple[RelayPhase, RelayPolicy]:
@@ -336,6 +369,8 @@ class TrialRelay:
                                 record=self.record,
                                 client=client,
                                 record_terminal_receipt=self.record_terminal_receipt,
+                                budget=self.budget,
+                                usage_only=self.config.record == "usage",
                             ),
                             port=self.port,
                             bridged_tools=self._bridged_tools,
@@ -519,6 +554,10 @@ class TrialRelay:
             }
             if self.config.usage_detail:
                 line.update(self._usage_detail(call))
+            if call.budget is not None:
+                line["budget"] = call.budget
+                line["call_id"] = call.budget["call_id"]
+                line["refused"] = call.budget.get("refusal_code") or line["refused"]
             self._append_usage_line(line)
         except Exception as error:
             if self.record_error is None:
@@ -638,6 +677,19 @@ USAGE_REFUSAL_CODES = frozenset(
         "request_too_large",
         "request_rejected",
         "tool_outside_agent_phase",
+        "token_budget",
+        "token_budget_insufficient",
+        "token_budget_wait",
+        "budget_closed",
+        "usage_unknown",
+        "unsupported_input",
+        "unsupported_model_profile",
+        "output_limit_required",
+        "invalid_request_value",
+        "invalid_reservation",
+        "reservation_too_large",
+        "unbounded_thinking",
+        "bound_violated",
     }
 )
 
