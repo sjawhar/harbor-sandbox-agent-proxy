@@ -23,14 +23,10 @@ the rest of the package sees one. It is tested with Inspect AI 0.3.278, 0.3.285 
 pydantic 2.13 or later: `RelayCall` leaves each detail field out of its serialization
 while the field holds its default, with pydantic's `Field(exclude_if=...)`.
 
-## Status
-
-Pre-release. Not yet on PyPI.
-
 ## Install
 
 ```bash
-uv add 'harbor-sandbox-agent-proxy[harbor,providers] @ git+https://github.com/sjawhar/harbor-sandbox-agent-proxy'
+uv add 'harbor-sandbox-agent-proxy[harbor,providers]'
 ```
 
 ## Hosting the relay
