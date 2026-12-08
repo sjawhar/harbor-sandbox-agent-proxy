@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
+import anyio
 import httpx
 import inspect_ai.agent
 import inspect_ai.event
@@ -697,3 +698,96 @@ async def test_a_served_tool_running_when_the_agents_turn_ends_is_completed_then
     assert isinstance(returned, inspect_ai.event.ToolEvent)
     assert returned.uuid == pending.uuid and returned.error is None
     assert returned.result == "pong: hello"
+
+
+class _GatedErrorSink(_Sink):
+    """A sink whose writes of a completed event with an error wait for ``gate``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def record(self, event: inspect_ai.event.Event) -> None:
+        if getattr(event, "error", None) is not None:
+            await self.gate.wait()
+        await super().record(event)
+
+
+async def test_a_tool_that_returns_while_the_turn_end_writes_its_error_ends_with_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tool returns while the turn end is still writing its error: its result is
+    written after that error, so the result is the tool call's last revision."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    sink = _GatedErrorSink()
+
+    async with _opened(
+        monkeypatch,
+        require_proposal=False,
+        tool=_blocking(entered, release),
+        sink=sink,
+    ) as harness:
+        running = asyncio.create_task(harness.call())
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        ending = asyncio.create_task(harness.relay.end_agent_phase())
+        for _ in range(20):
+            await asyncio.sleep(0)  # the turn end now waits on the tool's error write
+        release.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        sink.gate.set()
+        await ending
+        assert await running == "pong: hello"
+        outcome = await harness.relay.close()
+
+    errored, returned = sink.events
+    assert isinstance(errored, inspect_ai.event.ToolEvent)
+    assert isinstance(returned, inspect_ai.event.ToolEvent)
+    assert errored.uuid == returned.uuid
+    assert errored.error is not None and returned.error is None
+    assert outcome.events == [returned]
+
+
+class _CheckpointSink(_Sink):
+    """A sink that yields to the event loop before it keeps a completed event."""
+
+    async def record(self, event: inspect_ai.event.Event) -> None:
+        await anyio.sleep(0)
+        await super().record(event)
+
+
+async def test_a_cancelled_scope_still_records_the_served_tools_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inside a cancelled scope every later checkpoint raises again; the tool's
+    cancelled completion is recorded shielded from it."""
+    sink = _CheckpointSink()
+    holder: dict[str, anyio.CancelScope] = {}
+
+    @inspect_ai.tool.tool(name=_TOOL)
+    def cancelling(ran: list[str]) -> inspect_ai.tool.Tool:
+        del ran
+
+        async def execute(text: str) -> str:
+            """Cancel the caller's scope, then wait.
+
+            Args:
+                text: The text that is never echoed.
+            """
+            holder["scope"].cancel()
+            await anyio.sleep(1)
+            return text
+
+        return execute
+
+    async with _opened(
+        monkeypatch, require_proposal=False, tool=cancelling, sink=sink
+    ) as harness:
+        with anyio.CancelScope() as scope:
+            holder["scope"] = scope
+            _ = await harness.call()
+
+    assert scope.cancelled_caught
+    [cancelled] = sink.events
+    assert isinstance(cancelled, inspect_ai.event.ToolEvent)
+    assert cancelled.error is not None and cancelled.error.type == "cancelled"

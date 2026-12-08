@@ -180,9 +180,13 @@ the trial ends. It has three async methods:
 * `started(event)` receives a pending event (`pending` true) when the work it stands for
   begins.
 * `record(event)` receives each completed event. One that completes a pending event has
-  the same `uuid` and replaces it. An event that had no pending one arrives here alone.
+  the same `uuid` and replaces it. A later `record` with the same `uuid` supersedes an
+  earlier completed one: the end of the agent's turn completes what it left running as
+  an error, and a call or tool that finishes after all completes it again, always after
+  that error. An event that had no pending one arrives here alone.
 * `close(outcome)` receives the trial's `RelayOutcome`, once. Every pending event has
-  been completed by then.
+  been completed by then, and the outcome's `events` hold each event's last revision,
+  where its first one was.
 
 A failure in `started` or `record` propagates to the relay, which keeps the first one as
 the outcome's `record_error`; in the agent's turn it fails the trial. Both record modes

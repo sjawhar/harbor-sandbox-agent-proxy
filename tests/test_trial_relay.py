@@ -727,10 +727,12 @@ async def test_a_sink_that_fails_at_close_keeps_the_failure_and_returns_the_outc
     assert outcome.counts["unanswered_calls"] == 1
 
 
-def _started(*, uuid: str = "call-uuid-1") -> RelayCallStarted:
+def _started(
+    *, uuid: str = "call-uuid-1", phase: RelayPhase = "agent"
+) -> RelayCallStarted:
     return RelayCallStarted(
         uuid=uuid,
-        phase="agent",
+        phase=phase,
         ts_request=datetime.datetime.now(datetime.UTC),
         method="generate_anthropic",
         provider="anthropic",
@@ -739,6 +741,120 @@ def _started(*, uuid: str = "call-uuid-1") -> RelayCallStarted:
         request=_anthropic_request(_TASK),
         headers={},
     )
+
+
+def _answered(uuid: str) -> RelayCall:
+    return _call().model_copy(update={"uuid": uuid})
+
+
+class _GatedErrorSink(_Sink):
+    """A sink whose writes of a completed event with an error wait for ``gate``, as a
+    slow write does, while its other writes go straight through."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def record(self, event: inspect_ai.event.Event) -> None:
+        if getattr(event, "error", None) is not None:
+            await self.gate.wait()
+        await super().record(event)
+
+
+def _revisions(events: list[inspect_ai.event.Event], uuid: str) -> list[object]:
+    return [getattr(event, "error") for event in events if event.uuid == uuid]
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def test_a_call_answered_while_the_turn_end_writes_its_errors_is_not_lost() -> (
+    None
+):
+    """Two agent calls are in flight when the turn ends. While the turn end is still
+    writing their errors, the second is answered: the end of the turn does not fail, and
+    the answer is the call's last revision."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.started(_started(uuid="B"))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on A's error write
+    answering = asyncio.create_task(relay_instance.record(_answered("B")))
+    await _settle()
+    sink.gate.set()
+    await ending
+    await answering
+    outcome = await relay_instance.close()
+
+    turn_ended = "the agent's turn ended before the gateway answered"
+    assert _revisions(sink.events, "A") == [turn_ended]
+    assert _revisions(sink.events, "B") == [turn_ended, None]
+    assert outcome.counts["unanswered_calls"] == 1
+    assert [call.uuid for call in outcome.calls] == ["B"]
+
+
+async def test_a_call_answered_after_the_turn_end_replaces_its_error_in_the_outcome() -> (
+    None
+):
+    """A call the turn end completed and its answer then completed again is one event in
+    the outcome: the answer, where the error was."""
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.end_agent_phase()
+    await relay_instance.record(_answered("A"))
+    outcome = await relay_instance.close()
+
+    [event] = outcome.events
+    assert isinstance(event, inspect_ai.event.ModelEvent)
+    assert event.uuid == "A" and event.error is None
+    assert len(sink.events) == 2  # the live sink got both revisions
+    assert outcome.counts["unanswered_calls"] == 0
+
+
+async def test_a_call_the_turn_end_completed_is_not_completed_again_when_abandoned() -> (
+    None
+):
+    """The proxy cancels at close a call the end of the turn already completed; it is not
+    counted twice and gets no second error."""
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.end_agent_phase()
+
+    await relay_instance.abandoned(_started(uuid="A"), asyncio.CancelledError())
+    outcome = await relay_instance.close()
+
+    assert _revisions(sink.events, "A") == [
+        "the agent's turn ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+async def test_the_end_of_the_agents_turn_leaves_the_verifiers_calls_in_flight() -> (
+    None
+):
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="V", phase="verifier"))
+
+    await relay_instance.end_agent_phase()
+    at_turn_end = list(sink.events)
+    outcome = await relay_instance.close()
+
+    assert at_turn_end == []
+    assert _revisions(sink.events, "V") == [
+        "the trial ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
 
 
 async def test_usage_mode_passes_pending_and_unanswered_events_to_the_sink_only(

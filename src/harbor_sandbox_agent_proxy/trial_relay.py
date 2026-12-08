@@ -98,6 +98,11 @@ class TrialRelay:
     # Each agent call the end of its turn completed as unanswered whose record may
     # still arrive.
     _ended_unanswered: set[str] = dataclasses.field(default_factory=set)
+    # Held while the relay writes the errors of what a turn or the trial ended with; a
+    # late completion of one of them waits for it, so it is written last.
+    _completing: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    # Each event kept in ``events``, by uuid: its index there.
+    _event_index: dict[str, int] = dataclasses.field(default_factory=dict)
     # The agent's proposed tool calls no request has answered yet.
     _tools: model_events.ToolCallTracker = dataclasses.field(
         default_factory=model_events.ToolCallTracker
@@ -284,27 +289,33 @@ class TrialRelay:
         record (each counted in ``unanswered_calls``): at the end of the agent's turn
         only the agent's calls, at the end of the trial every one.
 
-        A call completed at the end of the turn may still be answered; its record then
-        completes it again (``record``)."""
-        at = datetime.datetime.now(datetime.UTC)
-        running, self._running_tools = self._running_tools, {}
-        tools = [
-            *self._tools.close(at=at, reason=ended.tool_call),
-            *(_unfinished(tool, at=at, reason=ended.tool) for tool in running.values()),
-        ]
-        for tool in tools:
-            with self._keeping_failure():
-                await self._record_event(tool)
-        unanswered = [
-            started
-            for started in self._pending.values()
-            if ended is _TRIAL_ENDED or started.phase == "agent"
-        ]
-        for started in unanswered:
-            del self._pending[started.uuid]
+        Everything it completes is taken from the registries at once, before the first
+        write, so a call answered or abandoned meanwhile is not taken twice. It writes
+        while it holds ``_completing``: a call or tool that finishes after all waits for
+        that lock, so its completion is written after, and supersedes, the error."""
+        async with self._completing:
+            at = datetime.datetime.now(datetime.UTC)
+            running, self._running_tools = self._running_tools, {}
+            tools = [
+                *self._tools.close(at=at, reason=ended.tool_call),
+                *(
+                    _unfinished(tool, at=at, reason=ended.tool)
+                    for tool in running.values()
+                ),
+            ]
+            calls = [
+                started
+                for started in list(self._pending.values())
+                if (ended is _TRIAL_ENDED or started.phase == "agent")
+                and self._pending.pop(started.uuid, None) is not None
+            ]
             if ended is _TURN_ENDED:
-                self._ended_unanswered.add(started.uuid)
-            await self._complete_unanswered(started, at=at, error=ended.call)
+                self._ended_unanswered.update(started.uuid for started in calls)
+            for tool in tools:
+                with self._keeping_failure():
+                    await self._record_event(tool)
+            for started in calls:
+                await self._complete_unanswered(started, at=at, error=ended.call)
 
     async def _complete_unanswered(
         self, started: RelayCallStarted, *, at: datetime.datetime, error: str
@@ -357,16 +368,28 @@ class TrialRelay:
             raise
 
     async def _record_event(self, event: inspect_ai.event.Event) -> None:
-        """Keep a completed event in full mode and pass it to the sink, preserving the
-        sink's first failure."""
-        if self.config.record == "full":
-            self.events.append(event)
+        """Keep a completed event in full mode (``_keep``) and pass it to the sink,
+        preserving the sink's first failure."""
+        self._keep(event)
         try:
             await self.sink.record(event)
         except Exception as error:
             if self.record_error is None:
                 self.record_error = error
             raise
+
+    def _keep(self, event: inspect_ai.event.Event) -> None:
+        """Keep a completed event in full mode: a revision of one already kept (the
+        same uuid) replaces it where it is, so the outcome holds each event once."""
+        if self.config.record != "full":
+            return
+        key = str(event.uuid)
+        index = self._event_index.get(key)
+        if index is None:
+            self._event_index[key] = len(self.events)
+            self.events.append(event)
+        else:
+            self.events[index] = event
 
     def _outcome(self) -> RelayOutcome:
         return RelayOutcome(
@@ -559,20 +582,22 @@ class TrialRelay:
         error: inspect_ai.tool.ToolCallError | None = None,
     ) -> None:
         """Complete a served tool's event. One the end of the agent's turn already
-        completed as an error is completed again, its outcome replacing that error."""
-        self._running_tools.pop(str(running.uuid), None)
-        finished = datetime.datetime.now(datetime.UTC)
-        await self._record_event(
-            running.model_copy(
-                update={
-                    "pending": None,
-                    "result": result,
-                    "error": error,
-                    "completed": finished,
-                    "working_time": (finished - running.timestamp).total_seconds(),
-                }
+        took is completed again once that end has written its error (``_completing``),
+        so this outcome supersedes the error."""
+        late = self._running_tools.pop(str(running.uuid), None) is None
+        async with self._completing if late else contextlib.nullcontext():
+            finished = datetime.datetime.now(datetime.UTC)
+            await self._record_event(
+                running.model_copy(
+                    update={
+                        "pending": None,
+                        "result": result,
+                        "error": error,
+                        "completed": finished,
+                        "working_time": (finished - running.timestamp).total_seconds(),
+                    }
+                )
             )
-        )
 
     async def _record_refused_tool_call(
         self, event: inspect_ai.event.ToolEvent
@@ -596,7 +621,7 @@ class TrialRelay:
                 }
             )
             return
-        self.events.append(event)
+        self._keep(event)
         await self.sink.record(event)
 
     def _append_usage_line(self, line: dict[str, object]) -> None:
@@ -749,12 +774,19 @@ class TrialRelay:
         """Append one call and its Inspect events, preserving the first sink failure.
 
         A call the end of the agent's turn completed as unanswered that is answered
-        after all is no longer counted as unanswered: its event completes it again."""
+        after all is no longer counted as unanswered: once that end has written its
+        error (``_completing``), its event completes it again, superseding the error."""
         if self._pending.pop(call.uuid, None) is None and (
             call.uuid in self._ended_unanswered
         ):
-            self._ended_unanswered.discard(call.uuid)
-            self._counts["unanswered_calls"] -= 1
+            async with self._completing:
+                self._ended_unanswered.discard(call.uuid)
+                self._counts["unanswered_calls"] -= 1
+                await self._record_call(call)
+            return
+        await self._record_call(call)
+
+    async def _record_call(self, call: RelayCall) -> None:
         if self.config.record == "usage":
             await self._record_usage(call)
             return
@@ -786,7 +818,7 @@ class TrialRelay:
                     self._answered_agent_events.append(event)
                     self._answered_agent_calls += 1
                     proposing = True
-            self.events.append(event)
+            self._keep(event)
             await self.sink.record(event)
             if proposing:
                 for tool in self._tools.propose(event):

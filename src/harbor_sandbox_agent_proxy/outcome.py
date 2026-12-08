@@ -64,10 +64,13 @@ class EventSink(Protocol):
     ``started`` receives a pending event (``pending`` true) when the work it stands for
     begins: a model call the relay is about to forward, a tool call an answered agent
     call proposed or a bridged tool the agent runs, a sandbox command or file transfer
-    Harbor makes. ``record`` receives each completed
-    event; one that completes a pending event has the same ``uuid`` and replaces it, and
-    every pending event is completed by the time ``close`` is called. An event that
-    had no pending one reaches ``record`` alone. ``close`` receives the outcome once.
+    Harbor makes. ``record`` receives each completed event; one that completes a pending
+    event has the same ``uuid`` and replaces it, and every pending event is completed by
+    the time ``close`` is called. A later ``record`` with the same ``uuid`` supersedes an
+    earlier completed one: the end of the agent's turn completes what it left running as
+    an error, and a call or tool that finishes after all completes it again. An event
+    that had no pending one reaches ``record`` alone. ``close`` receives the outcome
+    once; its ``events`` hold each event's last revision, where its first one was.
     """
 
     async def started(self, event: inspect_ai.event.Event) -> None: ...
