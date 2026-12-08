@@ -213,6 +213,15 @@ with a `permission` error. A proposed call no request answers, and a tool still 
 when the trial ends are completed as errors. The verifier's own tool calls are not
 tracked.
 
+Each command Harbor runs in the sandbox through `RelayEnvironment.exec`, and each file
+it moves with `upload_file` or `download_file`, is a pending `SandboxEvent` (`exec` with
+the command and its cwd, user and timeout, never its environment; `write_file` or
+`read_file` with the path, never the content), completed with the exit code and output,
+or the error. The output keeps the first and last 2,000 characters of stderr and
+stdout, and every protected value and caller key is redacted from the command, path and
+output. The relay's own staging and proxy work is not recorded. In full mode the
+outcome's `events` also hold the trial's sandbox events, ordered by start.
+
 A host that builds the handlers itself with `relay_methods` passes `started` to receive
 a `RelayCallStarted` for each call before its request is sent, with the uuid its
 `RelayCall` later carries.

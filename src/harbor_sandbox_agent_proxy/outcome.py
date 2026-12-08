@@ -62,7 +62,9 @@ class EventSink(Protocol):
     """Receive the Inspect events and completed outcome for one trial.
 
     ``started`` receives a pending event (``pending`` true) when the work it stands for
-    begins: a model call the relay is about to forward. ``record`` receives each completed
+    begins: a model call the relay is about to forward, a tool call an answered agent
+    call proposed or a bridged tool the agent runs, a sandbox command or file transfer
+    Harbor makes. ``record`` receives each completed
     event; one that completes a pending event has the same ``uuid`` and replaces it, and
     every pending event is completed by the time ``close`` is called. An event that
     had no pending one reaches ``record`` alone. ``close`` receives the outcome once.

@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import enum
 import json
 import logging
 import shlex
 import tempfile
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, override, runtime_checkable
+from typing import Any, Final, Protocol, override, runtime_checkable
 
+import anyio
 import harbor.environments.base as harbor_environment_base
+import inspect_ai.event
 import pydantic
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import EnvironmentCapabilities
@@ -29,11 +39,48 @@ from harbor.utils.import_path import import_class
 
 from .config import RelayConfig
 from .connection import harbor_connection_names
-from .outcome import EventSink, JsonOutcomeSink, RelayOutcome, TrialIdentity
+from .outcome import EventSink, JsonOutcomeSink, RelayOutcome, TrialIdentity, redact
 from .routing import ModelCall, Route, default_protected_values, default_route
+from .sandbox_adapter import is_relay_work
 from .task_metadata import BridgedMcpServer, read_bridged_servers
 
 logger = logging.getLogger(__name__)
+
+# How much of a recorded command's output a sandbox event keeps: its first and last
+# half, so both what it started with and how it ended are there.
+_OUTPUT_DISPLAY_CHARS: Final = 4000
+
+
+def _display(text: str) -> str:
+    """``text``, or its first and last ``_OUTPUT_DISPLAY_CHARS / 2`` characters with the
+    count of those between."""
+    if len(text) <= _OUTPUT_DISPLAY_CHARS:
+        return text
+    half = _OUTPUT_DISPLAY_CHARS // 2
+    omitted = len(text) - 2 * half
+    return f"{text[:half]}… [{omitted} characters omitted] …{text[-half:]}"
+
+
+def _exec_output(result: ExecResult) -> str | None:
+    """A command's output as Inspect's sandbox events show it: stderr, a blank line and
+    stdout when it wrote to stderr, else stdout; each part shortened (``_display``)."""
+    stdout = _display(result.stdout or "")
+    if result.stderr:
+        return f"{_display(result.stderr)}\n\n{stdout}"
+    return stdout or None
+
+
+def _completed(
+    pending: inspect_ai.event.SandboxEvent, **fields: object
+) -> inspect_ai.event.SandboxEvent:
+    return pending.model_copy(
+        update={
+            "pending": None,
+            "completed": datetime.datetime.now(datetime.UTC),
+            **fields,
+        }
+    )
+
 
 _TESTS_STAGE_TEMPLATE = ".sandbox-agent-proxy-tests.XXXXXXXXXX"
 _TESTS_STAGE_PREFIX = _TESTS_STAGE_TEMPLATE.rstrip("X")
@@ -345,6 +392,8 @@ class RelayEnvironment(BaseEnvironment):
     _configured_environments: tuple[tuple[str, Mapping[str, str]], ...]
     _tests_mirror: _TestsMirror | None
     _sink: EventSink | None
+    # The trial's completed sandbox events, kept in full recording for its outcome.
+    _sandbox_events: list[inspect_ai.event.Event]
     _setup_env: dict[str, str] | None
     relay: _RelayPhase | None
     outcome: RelayOutcome | None
@@ -413,6 +462,7 @@ class RelayEnvironment(BaseEnvironment):
         self._tests_mirror = None
         self._sink = None
         self._setup_env = None
+        self._sandbox_events = []
         self.relay = None
         self.outcome = None
         self.caller_keys = frozenset()
@@ -533,11 +583,80 @@ class RelayEnvironment(BaseEnvironment):
                     self.outcome = await relay.close()
             finally:
                 if self.outcome is not None:
-                    await (await self.open_sink()).close(self.outcome)
+                    await (await self.open_sink()).close(self._with_sandbox_events())
+
+    def _with_sandbox_events(self) -> RelayOutcome:
+        """The outcome with the trial's sandbox events among its own, by start time."""
+        assert self.outcome is not None
+        if not self._sandbox_events:
+            return self.outcome
+        events = sorted(
+            [*self.outcome.events, *self._sandbox_events],
+            key=lambda event: event.timestamp,
+        )
+        return dataclasses.replace(self.outcome, events=events)
+
+    def _recorded_secrets(self) -> frozenset[str]:
+        relay_keys = frozenset() if self.relay is None else self.relay.caller_keys
+        return frozenset({*self.protected_values(), *self.caller_keys, *relay_keys})
+
+    def _redacted(self, text: str) -> str:
+        redacted = redact(text, self._recorded_secrets())
+        assert isinstance(redacted, str)
+        return redacted
+
+    async def _recorded[T](
+        self,
+        pending: inspect_ai.event.SandboxEvent,
+        run: Callable[[], Awaitable[T]],
+        completion: Callable[[T], dict[str, object]],
+    ) -> T:
+        """Run a sandbox operation Harbor asked for, passing ``pending`` to the sink first
+        and its completion (``completion``'s fields of the result, or the error) after.
+
+        Every value ``_recorded_secrets`` names is redacted from the event's text. A
+        failure or a cancellation completes the event with the error as its output, then
+        propagates."""
+        sink = await self.open_sink()
+        await sink.started(pending)
+        try:
+            value = await run()
+        except BaseException as error:
+            failed = _completed(
+                pending,
+                output=self._redacted(_display(f"{type(error).__name__}: {error}")),
+            )
+            with anyio.CancelScope(shield=True):
+                await self._record_sandbox_event(sink, failed)
+            raise
+        fields = completion(value)
+        output = fields.get("output")
+        if isinstance(output, str):
+            fields["output"] = self._redacted(output)
+        await self._record_sandbox_event(sink, _completed(pending, **fields))
+        return value
+
+    async def _record_sandbox_event(
+        self, sink: EventSink, event: inspect_ai.event.SandboxEvent
+    ) -> None:
+        if self.config.record == "full":
+            self._sandbox_events.append(event)
+        await sink.record(event)
 
     @override
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
-        await self._inner.upload_file(source_path, target_path)
+        """Upload a file, recorded as a ``write_file`` sandbox event without its content
+        unless it is the relay's own transfer."""
+        if is_relay_work():
+            await self._inner.upload_file(source_path, target_path)
+            return
+        await self._recorded(
+            inspect_ai.event.SandboxEvent(
+                action="write_file", file=self._redacted(target_path), pending=True
+            ),
+            lambda: self._inner.upload_file(source_path, target_path),
+            lambda _: {},
+        )
 
     @override
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
@@ -644,7 +763,7 @@ class RelayEnvironment(BaseEnvironment):
 
     async def _discard_stage(self, stage: PurePosixPath, error: Exception) -> None:
         try:
-            result = await self.exec(
+            result = await self._exec_unobserved(
                 f"rm -rf -- {shlex.quote(str(stage))}", user="root"
             )
         except Exception as cleanup_error:  # noqa: BLE001
@@ -657,7 +776,7 @@ class RelayEnvironment(BaseEnvironment):
             )
 
     async def _exec_as_root(self, command: str, *, what: str) -> ExecResult:
-        result = await self.exec(command, user="root")
+        result = await self._exec_unobserved(command, user="root")
         if result.return_code != 0:
             output = (result.stderr or result.stdout or "no output").strip()
             raise RuntimeError(
@@ -667,7 +786,18 @@ class RelayEnvironment(BaseEnvironment):
 
     @override
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
-        await self._inner.download_file(source_path, target_path)
+        """Download a file, recorded as a ``read_file`` sandbox event without its content
+        unless it is the relay's own transfer."""
+        if is_relay_work():
+            await self._inner.download_file(source_path, target_path)
+            return
+        await self._recorded(
+            inspect_ai.event.SandboxEvent(
+                action="read_file", file=self._redacted(source_path), pending=True
+            ),
+            lambda: self._inner.download_file(source_path, target_path),
+            lambda _: {},
+        )
 
     @override
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
@@ -816,6 +946,48 @@ class RelayEnvironment(BaseEnvironment):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
+        """Run a command, recorded as an ``exec`` sandbox event (the command, its cwd,
+        user and timeout, never its environment; then its exit code and output) unless
+        it is the relay's own work."""
+        if is_relay_work():
+            return await self._exec_unobserved(
+                command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+            )
+        options: dict[str, pydantic.JsonValue] = {
+            name: value
+            for name, value in (
+                ("cwd", cwd),
+                ("user", user),
+                ("timeout_sec", timeout_sec),
+            )
+            if value is not None
+        }
+        return await self._recorded(
+            inspect_ai.event.SandboxEvent(
+                action="exec",
+                cmd=self._redacted(command),
+                options=options or None,
+                pending=True,
+            ),
+            lambda: self._exec_unobserved(
+                command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+            ),
+            lambda result: {
+                "result": result.return_code,
+                "output": _exec_output(result),
+            },
+        )
+
+    async def _exec_unobserved(
+        self,
+        command: str,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
+        user: str | int | None = None,
+    ) -> ExecResult:
+        """Run a command in the sandbox with the confined environment, unrecorded: the
+        relay's own staging and plumbing."""
         self._inner.default_user = self.default_user
         return await self._inner.exec(
             command,

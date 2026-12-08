@@ -9,6 +9,7 @@ from typing import ClassVar, cast
 
 import harbor.environments.base as harbor_environment_base
 import harbor.models.agent.context as agent_context
+import inspect_ai.event
 import pytest
 
 from harbor_sandbox_agent_proxy import agent as relay_agent
@@ -25,6 +26,7 @@ from harbor_sandbox_agent_proxy.routing import (
     default_protected_values,
     match_declared,
 )
+from harbor_sandbox_agent_proxy.sandbox_adapter import HarborSandboxEnvironment
 from harbor_sandbox_agent_proxy.task_metadata import BridgedMcpServer
 from tests.test_relay_agent import InstalledAgent
 from tests.test_relay_environment import _empty_relay_outcome, _environment, _inner
@@ -365,3 +367,200 @@ async def test_runner_loop_outcome_closes_the_host_sink_at_stop(
     await environment.stop(delete=False)
 
     assert Host.event_sink.outcomes == [outcome]
+
+
+def _sandbox_events(
+    events: list[object],
+) -> list[inspect_ai.event.SandboxEvent]:
+    return [
+        event for event in events if isinstance(event, inspect_ai.event.SandboxEvent)
+    ]
+
+
+def _answering(
+    monkeypatch: pytest.MonkeyPatch, result: harbor_environment_base.ExecResult
+) -> None:
+    """Make the fake inner environment answer every command with ``result``."""
+    inner = _inner()
+    original = inner.exec
+
+    async def exec(
+        command: str, **kwargs: object
+    ) -> harbor_environment_base.ExecResult:
+        await original(command, **kwargs)  # pyright: ignore[reportArgumentType]
+        return result
+
+    monkeypatch.setattr(inner, "exec", exec)
+
+
+def _host_environment(tmp_path: Path, **relay: object) -> RelayEnvironment:
+    Host.reset(secret="s3cr3t")
+    return _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"], **relay},
+    )
+
+
+async def test_a_harbor_exec_is_a_pending_then_completed_sandbox_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _host_environment(tmp_path)
+    _answering(
+        monkeypatch,
+        harbor_environment_base.ExecResult(stdout="hi\n", stderr="warn", return_code=3),
+    )
+
+    result = await environment.exec(
+        "echo hi", cwd="/app", env={"KEPT": "secret-free"}, user="root", timeout_sec=30
+    )
+
+    sink = Host.event_sink
+    [pending] = _sandbox_events(sink.pending)
+    [done] = _sandbox_events(sink.records)
+    assert (pending.action, pending.cmd, pending.pending) == ("exec", "echo hi", True)
+    assert pending.options == {"cwd": "/app", "user": "root", "timeout_sec": 30}
+    assert pending.output is None and pending.completed is None
+    assert done.uuid == pending.uuid and done.pending is None
+    assert done.result == result.return_code == 3
+    assert done.output == "warn\n\nhi\n"
+    assert done.completed is not None and done.completed >= done.timestamp
+    assert "secret-free" not in done.model_dump_json()
+
+
+async def test_a_protected_value_never_reaches_a_sandbox_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command and its output are redacted of the host's protected values and of
+    every caller key the relay minted."""
+    environment = _host_environment(tmp_path)
+    environment.caller_keys = frozenset({"caller-key-1"})
+    _answering(
+        monkeypatch,
+        harbor_environment_base.ExecResult(
+            stdout="echoed s3cr3t and caller-key-1", return_code=0
+        ),
+    )
+
+    await environment.exec("curl -H 'x-key: s3cr3t' -H 'y: caller-key-1' http://h")
+
+    [pending] = _sandbox_events(Host.event_sink.pending)
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert pending.cmd == "curl -H 'x-key: [REDACTED]' -H 'y: [REDACTED]' http://h"
+    assert done.output == "echoed [REDACTED] and [REDACTED]"
+
+
+async def test_a_long_output_keeps_its_start_and_its_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _host_environment(tmp_path)
+    _answering(
+        monkeypatch,
+        harbor_environment_base.ExecResult(
+            stdout="a" * 3000 + "b" * 3000, return_code=0
+        ),
+    )
+
+    await environment.exec("make")
+
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.output == "a" * 2000 + "… [2000 characters omitted] …" + "b" * 2000
+
+
+async def test_a_command_that_raises_completes_its_event_with_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _host_environment(tmp_path)
+
+    async def exec(
+        command: str, **kwargs: object
+    ) -> harbor_environment_base.ExecResult:
+        del kwargs
+        raise TimeoutError(f"{command} timed out holding s3cr3t")
+
+    monkeypatch.setattr(_inner(), "exec", exec)
+
+    with pytest.raises(TimeoutError):
+        await environment.exec("sleep 100", timeout_sec=1)
+
+    [pending] = _sandbox_events(Host.event_sink.pending)
+    [done] = _sandbox_events(Host.event_sink.records)
+    assert done.uuid == pending.uuid and done.pending is None
+    assert done.result is None
+    assert done.output == "TimeoutError: sleep 100 timed out holding [REDACTED]"
+
+
+async def test_file_transfers_are_sandbox_events_without_their_content(
+    tmp_path: Path,
+) -> None:
+    environment = _host_environment(tmp_path)
+    source = tmp_path / "upload.txt"
+    source.write_text("file content", encoding="utf-8")
+
+    await environment.upload_file(source, "/app/upload.txt")
+    await environment.download_file("/app/result.txt", tmp_path / "result.txt")
+
+    pending = _sandbox_events(Host.event_sink.pending)
+    done = _sandbox_events(Host.event_sink.records)
+    assert [(event.action, event.file) for event in pending] == [
+        ("write_file", "/app/upload.txt"),
+        ("read_file", "/app/result.txt"),
+    ]
+    assert [event.uuid for event in done] == [event.uuid for event in pending]
+    assert all(event.pending is None and event.completed for event in done)
+    assert all(event.output is None and event.input is None for event in done)
+    assert [call.name for call in _inner().calls][-2:] == [
+        "upload_file",
+        "download_file",
+    ]
+
+
+async def test_the_relays_own_staging_commands_are_not_recorded(
+    tmp_path: Path,
+) -> None:
+    """Installing the verifier's tests runs root-only staging commands of the relay's
+    own; they are not Harbor's, so none is a sandbox event."""
+    environment = _host_environment(tmp_path)
+    tests = tmp_path / "tests-source"
+    tests.mkdir()
+    (tests / "test.sh").write_text("exit 0\n", encoding="utf-8")
+
+    # The fake sandbox prints no stage, so the staging fails after its first command.
+    with pytest.raises(RuntimeError, match="printed no stage"):
+        await environment.upload_dir(tests, "/tests")
+
+    assert [call.name for call in _inner().calls].count("exec") == 1
+    assert _sandbox_events(Host.event_sink.pending) == []
+    assert _sandbox_events(Host.event_sink.records) == []
+
+
+async def test_the_relays_proxy_plumbing_is_not_recorded(tmp_path: Path) -> None:
+    """The relay drives the sandbox through its Inspect adapter (the proxy, its service
+    polling, the files behind them); none of that is a sandbox event."""
+    environment = _host_environment(tmp_path)
+    adapter = HarborSandboxEnvironment(environment, default_user="root")
+
+    await adapter.exec(["true"])
+    await adapter.write_file("/tmp/x", "data")
+
+    assert {call.name for call in _inner().calls} >= {"exec", "upload_file"}
+    assert _sandbox_events(Host.event_sink.pending) == []
+    assert _sandbox_events(Host.event_sink.records) == []
+
+
+async def test_the_outcome_keeps_the_trials_sandbox_events_in_full_mode_only(
+    tmp_path: Path,
+) -> None:
+    """Full recording adds the completed sandbox events to the outcome the sink closes
+    with, ordered by start among the relay's own; usage mode keeps none."""
+    for mode, kept in (("full", 1), ("usage", 0)):
+        environment = _host_environment(tmp_path / mode, record=mode)
+        relay = ClosingRelay([], _empty_relay_outcome())
+        environment.attach_relay(relay)
+        await environment.exec("true")
+
+        await environment.stop(delete=True)
+
+        [closed] = Host.event_sink.outcomes
+        assert len(_sandbox_events(list(closed.events))) == kept
+        assert len(_sandbox_events(Host.event_sink.records)) == 1
