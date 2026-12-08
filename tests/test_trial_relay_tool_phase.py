@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import json
 import types
-from collections.abc import AsyncGenerator, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -146,6 +147,7 @@ def _grant(
 class _Harness:
     relay: TrialRelay
     bridge: SandboxAgentBridge
+    sink: _Sink
     sink_events: list[inspect_ai.event.Event]
     ran: list[str]
     failures: list[Exception]
@@ -159,15 +161,21 @@ class _Harness:
 
 @contextlib.asynccontextmanager
 async def _opened(
-    monkeypatch: pytest.MonkeyPatch, *, require_proposal: bool
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    require_proposal: bool,
+    tool: Callable[[list[str]], inspect_ai.tool.Tool] = ping,
+    sink: _Sink | None = None,
 ) -> AsyncGenerator[_Harness]:
+    """Open a trial relay whose bridged server serves ``tool`` (built with the list it
+    appends each ping it runs to) through Inspect's own bridge, recording into ``sink``."""
     ran: list[str] = []
-    sink = _Sink()
+    sink = sink or _Sink()
     captured: list[Sequence[inspect_ai.agent.BridgedToolsSpec]] = []
 
     class ToolSource:
         async def tools(self) -> list[inspect_ai.tool.Tool]:
-            return [ping(ran)]
+            return [tool(ran)]
 
     def server(*, name: str, command: str, args: list[str]) -> object:
         del name, command, args
@@ -236,6 +244,7 @@ async def _opened(
         yield _Harness(
             relay=relay_instance,
             bridge=bridge,
+            sink=sink,
             sink_events=sink.events,
             ran=ran,
             failures=failures,
@@ -246,10 +255,13 @@ async def _opened(
 
 
 def _refusals(harness: _Harness) -> list[inspect_ai.event.ToolEvent]:
+    """The refused calls among the trial's events: each one outside the agent's turn."""
     assert harness.sink_events == harness.relay.events
     refusals: list[inspect_ai.event.ToolEvent] = []
     for event in harness.relay.events:
         assert isinstance(event, inspect_ai.event.ToolEvent)
+        if _phase(event) == "agent":
+            continue  # a call served in the agent's turn
         assert event.function == _TOOL
         assert event.arguments == _ARGUMENTS
         assert event.result == ""
@@ -309,8 +321,11 @@ async def test_a_codex_trials_bare_call_is_served_in_the_agents_turn_and_refused
 
         assert await call(_SERVER, _TOOL, dict(_ARGUMENTS)) == "pong: hello"
         assert harness.ran == ["hello"]
-        assert harness.relay.events == []
-        assert harness.sink_events == []
+        # The served call is recorded, completed, as the trial's only event so far.
+        [served] = harness.relay.events
+        assert isinstance(served, inspect_ai.event.ToolEvent)
+        assert served.result == "pong: hello" and served.error is None
+        assert harness.sink_events == [served]
 
         await harness.relay.end_agent_phase()
         with pytest.raises(inspect_ai.tool.ToolError, match="relay phase: verifier"):
@@ -390,12 +405,26 @@ async def _never_refused(event: inspect_ai.event.ToolEvent) -> None:
     raise AssertionError(f"the agent phase refused a tool call: {event!r}")
 
 
+async def _run_unrecorded(
+    server: str,
+    function: str,
+    arguments: dict[str, pydantic.JsonValue],
+    run: Callable[[], Awaitable[inspect_ai.tool.ToolResult]],
+) -> inspect_ai.tool.ToolResult:
+    del server, function, arguments
+    return await run()
+
+
 async def test_the_guard_changes_nothing_the_bridge_serves_for_the_tool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     inner = ping([])
     guarded = phase_guarded_tool(
-        inner, server=_SERVER, phase=lambda: "agent", refused=_never_refused
+        inner,
+        server=_SERVER,
+        phase=lambda: "agent",
+        refused=_never_refused,
+        served=_run_unrecorded,
     )
     expected = inspect_ai.tool.ToolDef(inner)
     actual = inspect_ai.tool.ToolDef(guarded)
@@ -430,3 +459,203 @@ async def test_the_guard_changes_nothing_the_bridge_serves_for_the_tool(
     assert isinstance(listed, dict)
     assert listed["name"] == _TOOL
     assert listed["description"] == expected.description
+
+
+def _served_metadata() -> dict[str, object]:
+    return {RELAY_METADATA_KEY: {"phase": "agent", "server": _SERVER}}
+
+
+async def test_a_served_bridged_tool_is_pending_while_it_runs_then_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through Inspect's bridge: a tool the agent calls in its turn reaches the sink
+    pending before it runs, then completed under the same uuid with its result and the
+    time it ran."""
+    sink = _Sink()
+    seen: list[list[tuple[str, bool | None]]] = []
+
+    @inspect_ai.tool.tool(name=_TOOL)
+    def watched(ran: list[str]) -> inspect_ai.tool.Tool:
+        async def execute(text: str) -> str:
+            """Answer a ping, noting what the sink has seen pending.
+
+            Args:
+                text: The text to echo back.
+            """
+            seen.append([(event.event, event.pending) for event in sink.pending])
+            ran.append(text)
+            return f"pong: {text}"
+
+        return execute
+
+    async with _opened(
+        monkeypatch, require_proposal=False, tool=watched, sink=sink
+    ) as harness:
+        assert await harness.call() == "pong: hello"
+
+    assert seen == [[("tool", True)]]
+    [pending] = sink.pending
+    [done] = sink.events
+    assert isinstance(pending, inspect_ai.event.ToolEvent)
+    assert isinstance(done, inspect_ai.event.ToolEvent)
+    assert (pending.function, pending.arguments) == (_TOOL, _ARGUMENTS)
+    assert pending.metadata == done.metadata == _served_metadata()
+    assert done.uuid == pending.uuid and done.id == pending.id
+    assert done.pending is None and done.result == "pong: hello" and done.error is None
+    assert done.completed is not None and done.completed >= done.timestamp
+    assert done.working_time == (done.completed - done.timestamp).total_seconds()
+    assert harness.relay.events == [done]
+
+
+async def test_a_served_bridged_tool_that_raises_completes_with_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @inspect_ai.tool.tool(name=_TOOL)
+    def failing(ran: list[str]) -> inspect_ai.tool.Tool:
+        del ran
+
+        async def execute(text: str) -> str:
+            """Fail to answer a ping.
+
+            Args:
+                text: The text that is not echoed.
+            """
+            raise inspect_ai.tool.ToolError(f"cannot ping {text}")
+
+        return execute
+
+    async with _opened(monkeypatch, require_proposal=False, tool=failing) as harness:
+        with pytest.raises(inspect_ai.tool.ToolError, match="cannot ping hello"):
+            _ = await harness.call()
+
+    [pending] = harness.sink.pending
+    [done] = harness.sink_events
+    assert isinstance(done, inspect_ai.event.ToolEvent)
+    assert done.uuid == pending.uuid and done.pending is None
+    assert done.error is not None and done.error.type == "unknown"
+    assert done.error.message == "cannot ping hello"
+    assert harness.failures == []
+
+
+async def test_a_served_call_completes_the_pending_proposal_its_model_call_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call the model proposed and the bridge then served is one tool event: the
+    served call takes the proposal's uuid and id, and the next request that carries its
+    result completes nothing more."""
+    proposed = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": f"mcp__{_SERVER}__{_TOOL}",
+                "input": dict(_ARGUMENTS),
+            }
+        ],
+        "stop_reason": "tool_use",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    final = {
+        **proposed,
+        "content": [{"type": "text", "text": "Done."}],
+        "stop_reason": "end_turn",
+    }
+    answers = iter([proposed, final])
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    task: pydantic.JsonValue = {"role": "user", "content": "Ping."}
+    async with (
+        _opened(monkeypatch, require_proposal=False) as harness,
+        httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client,
+    ):
+        generate = relay_methods(
+            harness.relay.current_policy,
+            harness.relay.route,
+            record=harness.relay.record,
+            started=harness.relay.started,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": harness.relay.agent_key}
+        _ = await generate({"model": "claude-test", "messages": [task]}, key)
+        assert await harness.call() == "pong: hello"
+        _ = await generate(
+            {
+                "model": "claude-test",
+                "messages": [
+                    task,
+                    {"role": "assistant", "content": proposed["content"]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": "pong: hello",
+                            }
+                        ],
+                    },
+                ],
+            },
+            key,
+        )
+        outcome = await harness.relay.close()
+
+    [proposal] = [
+        e for e in harness.sink.pending if isinstance(e, inspect_ai.event.ToolEvent)
+    ]
+    tools = [e for e in outcome.events if isinstance(e, inspect_ai.event.ToolEvent)]
+    assert [event.event for event in outcome.events] == ["model", "tool", "model"]
+    [served] = tools
+    assert (served.uuid, served.id) == (proposal.uuid, "toolu_1")
+    assert served.pending is None and served.result == "pong: hello"
+    assert served.function == f"mcp__{_SERVER}__{_TOOL}"
+    assert served.metadata is not None
+    assert served.metadata[RELAY_METADATA_KEY] == {"phase": "agent", "server": _SERVER}
+    assert outcome.events == harness.sink_events
+
+
+async def test_a_served_tool_still_running_when_the_trial_ends_is_errored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The proxy cancels a tool still running when it stops; closing the relay completes
+    the tool's pending event as an error."""
+    entered = asyncio.Event()
+
+    @inspect_ai.tool.tool(name=_TOOL)
+    def hanging(ran: list[str]) -> inspect_ai.tool.Tool:
+        del ran
+
+        async def execute(text: str) -> str:
+            """Never answer a ping.
+
+            Args:
+                text: The text that is never echoed.
+            """
+            entered.set()
+            await asyncio.Event().wait()
+            return text
+
+        return execute
+
+    async with _opened(monkeypatch, require_proposal=False, tool=hanging) as harness:
+        running = asyncio.create_task(harness.call())
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        running.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await running
+        outcome = await harness.relay.close()
+
+    [pending] = harness.sink.pending
+    [errored] = harness.sink_events
+    assert isinstance(errored, inspect_ai.event.ToolEvent)
+    assert errored.uuid == pending.uuid and errored.pending is None
+    assert errored.error is not None
+    assert errored.error.message == "the trial ended before the tool returned"
+    assert outcome.events == [errored]

@@ -199,6 +199,20 @@ convert. A call the gateway has not answered when the trial ends is completed as
 errored event (`error` "the trial ended before the gateway answered") and counted in the
 outcome's `unanswered_calls`.
 
+Each tool call an answered agent call proposes reaches `started` as a pending
+`ToolEvent` (the call's id, function and arguments) when that call is recorded, timed
+where it ended. The agent's next request that carries the call's result completes it,
+as that request starts, with the result, the tool message's error and the time the
+agent took (`working_time`). A bridged tool the agent calls in its turn is a pending
+`ToolEvent` while it runs, completed with its result or error and the time it ran; its
+relay metadata names the phase and the bridged server. When an answered call proposed
+that served call (under a name the tool is known by, with the same arguments), the
+served call completes the proposal's event, so the tool call is one event under the
+proposal's id. A bridged tool refused outside the agent's turn is one completed event
+with a `permission` error. A proposed call no request answers, and a tool still running,
+when the trial ends are completed as errors. The verifier's own tool calls are not
+tracked.
+
 A host that builds the handlers itself with `relay_methods` passes `started` to receive
 a `RelayCallStarted` for each call before its request is sent, with the uuid its
 `RelayCall` later carries.

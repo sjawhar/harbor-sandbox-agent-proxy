@@ -9,7 +9,7 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Self, override
+from typing import Any, Self, override
 
 import pytest
 from harbor.agents.installed.base import BaseInstalledAgent
@@ -389,6 +389,29 @@ def _job(task: Path, *, host: str, agent: str, model: str) -> dict[str, object]:
     }
 
 
+def _completed_events_and_served_tool(payload: Any, dialect: str) -> Any:
+    """Check that the outcome keeps completed events only, each call's event under the
+    call's uuid, and one event for the tool call the first answer proposed, which the
+    agent ran through the bridged server: completed under the proposal's id and timed by
+    the served call. Return that tool event."""
+    events = payload["events"]
+    assert [event["pending"] for event in events] == [None] * len(events)
+    assert [call["uuid"] for call in payload["calls"]] == [
+        event["uuid"] for event in events if event["event"] == "model"
+    ]
+    [served] = [
+        event
+        for event in events
+        if event["event"] == "tool"
+        and event["metadata"]["sandbox_agent_proxy"]["phase"] == "agent"
+    ]
+    assert served["id"] == ("tool_call" if dialect == "messages" else "call_id")
+    assert served["metadata"]["sandbox_agent_proxy"]["server"] == "e2e-tools"
+    assert served["error"] is None and served["working_time"] is not None
+    assert "during-agent" in json.dumps(served["result"])
+    return served
+
+
 @pytest.mark.e2e
 @pytest.mark.docker
 @pytest.mark.parametrize("host", ["default", "subclass"])
@@ -510,25 +533,21 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         for event in payload["events"]
         if event["event"] == "model"
     ] == ["agent", "agent", "verifier"]
-    # The outcome keeps completed events only, and each call's event has its uuid.
-    assert [event["pending"] for event in payload["events"]] == [None] * len(
-        payload["events"]
-    )
-    assert [call["uuid"] for call in payload["calls"]] == [
-        event["uuid"] for event in payload["events"] if event["event"] == "model"
-    ]
+    served = _completed_events_and_served_tool(payload, dialect)
     assert HOST_KEY not in outcome.read_text(encoding="utf-8")
 
     if host == "subclass":
         [events] = (tmp_path / "jobs").glob("**/e2e-host/events.jsonl")
         rows = list(_capture_rows(events))
         # The host's sink gets each model call pending before the gateway answers it,
-        # then completed under the same uuid.
+        # then completed under the same uuid; the tool call the first answer proposed
+        # is pending from then until the served call returns.
         assert [(row["event"], row["pending"]) for row in rows] == [
             ("model", True),
             ("model", None),
-            ("model", True),
+            ("tool", True),
             ("tool", None),
+            ("model", True),
             ("model", None),
             ("model", True),
             ("model", None),
@@ -538,6 +557,7 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         assert [row["uuid"] for row in model_rows[::2]] == [
             row["uuid"] for row in model_rows[1::2]
         ]
+        assert rows[2]["uuid"] == rows[3]["uuid"] == served["uuid"]
         assert HOST_KEY not in events.read_text(encoding="utf-8")
 
     [sandbox_environment] = (tmp_path / "jobs").glob("**/agent/environment.json")

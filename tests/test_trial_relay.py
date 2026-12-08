@@ -677,6 +677,148 @@ async def test_a_sink_that_fails_a_pending_event_is_re_raised_and_preserved() ->
     assert outcome.counts["unanswered_calls"] == 0
 
 
+_TOOL_USE: dict[str, pydantic.JsonValue] = {
+    "type": "tool_use",
+    "id": "toolu_1",
+    "name": "bash",
+    "input": {"cmd": "ls"},
+}
+
+
+def _proposing_answer(tool_use_id: str) -> dict[str, pydantic.JsonValue]:
+    return {
+        **_anthropic_answer(""),
+        "content": [{**_TOOL_USE, "id": tool_use_id}],
+        "stop_reason": "tool_use",
+    }
+
+
+def _answering_request() -> dict[str, pydantic.JsonValue]:
+    """The agent's next request: the task, the proposal and the tool's result."""
+    return _anthropic_request(
+        _TASK,
+        {"role": "assistant", "content": [_TOOL_USE]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a\nb"}
+            ],
+        },
+    )
+
+
+def _kinds(events: list[inspect_ai.event.Event]) -> list[tuple[str, str | None]]:
+    return [(event.event, event.uuid) for event in events]
+
+
+async def test_a_proposed_tool_call_is_pending_until_the_next_request_carries_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the relay's own proxy wiring: a tool call an answered agent call proposed
+    reaches the sink pending once that call is recorded; the next request that carries
+    its result completes it when it starts, under the same uuid, with the result and the
+    time the agent took; a tool call the last answer proposed is errored at close."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    answers = iter([_proposing_answer("toolu_1"), _proposing_answer("toolu_2")])
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        generate = handlers["generate_anthropic"]
+        key = {"x-api-key": relay_instance.agent_key}
+        _ = await generate(_anthropic_request(_TASK), key)
+        _ = await generate(_answering_request(), key)
+    outcome = await relay_instance.close()
+
+    first_model, proposed, second_model, last = sink.pending
+    assert isinstance(proposed, inspect_ai.event.ToolEvent)
+    assert isinstance(last, inspect_ai.event.ToolEvent)
+    assert (first_model.event, second_model.event) == ("model", "model")
+    assert (proposed.id, proposed.function, proposed.arguments) == (
+        "toolu_1",
+        "bash",
+        {"cmd": "ls"},
+    )
+    assert proposed.pending is True and last.id == "toolu_2"
+    first_call, second_call = outcome.calls
+    assert proposed.timestamp == first_call.ts_response
+    assert _kinds(sink.events) == [
+        ("model", first_call.uuid),
+        ("tool", proposed.uuid),
+        ("model", second_call.uuid),
+        ("tool", last.uuid),
+    ]
+    done, errored = sink.events[1], sink.events[3]
+    assert isinstance(done, inspect_ai.event.ToolEvent)
+    assert isinstance(errored, inspect_ai.event.ToolEvent)
+    assert done.pending is None and done.result == "a\nb" and done.error is None
+    assert done.completed == second_call.ts_request
+    assert done.working_time == (
+        (second_call.ts_request - first_call.ts_response).total_seconds()
+    )
+    assert errored.pending is None and errored.error is not None
+    assert errored.error.message == (
+        "the trial ended before the agent answered the tool call"
+    )
+    assert outcome.events == sink.events
+
+
+async def test_the_verifiers_proposed_tool_calls_are_not_tool_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A judge's tool calls are the judge's, not the agent's: only the agent's turn
+    tracks them."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_proposing_answer("toolu_1"))
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        await relay_instance.end_agent_phase()
+        _ = await handlers["generate_anthropic"](
+            _anthropic_request(_TASK), {"x-api-key": relay_instance.verifier_key}
+        )
+    outcome = await relay_instance.close()
+
+    assert [event.event for event in sink.pending] == ["model"]
+    assert [event.event for event in outcome.events] == ["model"]
+
+
+async def test_usage_mode_passes_the_tool_lifecycle_to_the_sink_only(
+    tmp_path: Path,
+) -> None:
+    relay_instance = _usage_relay(tmp_path)
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    answers = iter([_proposing_answer("toolu_1"), _anthropic_answer("Done.")])
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            started=relay_instance.started,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": relay_instance.agent_key}
+        _ = await generate(_anthropic_request(_TASK), key)
+        _ = await generate(_answering_request(), key)
+    outcome = await relay_instance.close()
+
+    [proposed] = [e for e in sink.pending if isinstance(e, inspect_ai.event.ToolEvent)]
+    [done] = [e for e in sink.events if isinstance(e, inspect_ai.event.ToolEvent)]
+    assert done.uuid == proposed.uuid and done.result == "a\nb"
+    assert outcome.events == [] and relay_instance.events == []
+
+
 def _model_event(
     messages: list[inspect_ai.model.ChatMessage],
     reply: str | inspect_ai.model.ChatMessageAssistant,
@@ -1717,6 +1859,7 @@ async def test_usage_mode_keeps_no_refused_tool_call_arguments(tmp_path: Path) -
         server="task-tools",
         phase=lambda: "verifier",
         refused=relay_instance._record_refused_tool_call,
+        served=relay_instance._serve_tool,
     )
     for _ in range(3):
         with pytest.raises(inspect_ai.tool.ToolError):

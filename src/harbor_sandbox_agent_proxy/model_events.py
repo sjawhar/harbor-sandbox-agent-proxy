@@ -20,9 +20,10 @@ A call the relay forwards is first a pending event (``pending_model_event``): th
 gateway never answered before the trial ended is completed as an error
 (``unanswered_model_event``).
 
-``tool_events_between`` gives the ``ToolEvent`` for each tool call one model call
-proposed that the next call's request answers, the event Inspect records a tool call with.
-``response_usage`` reads a response's usage with the same converter an event uses.
+``ToolCallTracker`` holds each tool call an answered agent call proposed as a pending
+``ToolEvent``, the event Inspect records a tool call with, until a later request carries
+its result. ``response_usage`` reads a response's usage with the same converter an event
+uses.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeGuard, TypeIs
+from uuid import uuid4
 
 import inspect_ai.event
 import inspect_ai.model
@@ -40,7 +42,7 @@ from ._inspect_compat import BridgePolicyError
 
 if TYPE_CHECKING:
     import datetime
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from anthropic.types import MessageParam
     from google.genai.types import ContentDict
@@ -61,6 +63,10 @@ _CONVERSION_ERROR_TYPE_KEY: Final = "conversion_error_type"
 
 # The error of a call's event when the trial ended before the gateway answered it.
 UNANSWERED_ERROR: Final = "the trial ended before the gateway answered"
+
+# The error of a proposed tool call's event when no request answered it before the
+# trial ended.
+_UNANSWERED_TOOL_CALL: Final = "the trial ended before the agent answered the tool call"
 
 
 class ModelCallConversionError(ValueError):
@@ -304,46 +310,111 @@ async def response_usage(
     return output.usage
 
 
-def tool_events_between(
-    previous: inspect_ai.event.ModelEvent,
-    next_input: Sequence[inspect_ai.model.ChatMessage],
-) -> list[inspect_ai.event.ToolEvent]:
-    """A ``ToolEvent`` for each tool call ``previous`` proposed that ``next_input`` answers.
+class ToolCallTracker:
+    """The tool calls answered agent calls proposed, each a pending ``ToolEvent`` until a
+    later request carries its result.
 
-    The agent ran those calls between the two model calls; the next request carries each
-    one's result as a tool message naming the call's id. A proposed call the next request
-    does not answer gets no event. Each event sits where ``previous`` ended.
+    The agent runs the calls a model call proposes before its next request, which
+    carries each one's result as a tool message naming the call's id. ``propose`` makes
+    a pending event for each tool call an answered call's output proposes, sitting where
+    that call ended. ``resolve`` completes, under the same uuid, each one a request
+    answers, with the tool message's result and error and the time the agent took.
+    ``claim`` hands over the pending event of the proposal a served bridged tool runs, so
+    the served call completes it. ``close`` errors each call still pending.
     """
-    if not previous.output.choices:
-        return []
-    results = {
-        message.tool_call_id: message
-        for message in next_input
-        if isinstance(message, inspect_ai.model.ChatMessageTool)
-        and message.tool_call_id
-    }
-    when = previous.completed or previous.timestamp
-    working_start = previous.working_start + (previous.working_time or 0.0)
-    events: list[inspect_ai.event.ToolEvent] = []
-    for tool_call in previous.output.message.tool_calls or []:
-        result = results.get(tool_call.id)
-        if result is None:
-            continue
-        events.append(
-            inspect_ai.event.ToolEvent(
+
+    def __init__(self) -> None:
+        self._pending: dict[str, inspect_ai.event.ToolEvent] = {}
+
+    def propose(
+        self, event: inspect_ai.event.ModelEvent
+    ) -> list[inspect_ai.event.ToolEvent]:
+        """A pending ``ToolEvent`` for each tool call ``event``'s output proposes."""
+        if not event.output.choices:
+            return []
+        when = event.completed or event.timestamp
+        working_start = event.working_start + (event.working_time or 0.0)
+        proposed: list[inspect_ai.event.ToolEvent] = []
+        for tool_call in event.output.message.tool_calls or []:
+            if tool_call.id in self._pending:
+                continue
+            pending = inspect_ai.event.ToolEvent(
+                uuid=str(uuid4()),
                 id=tool_call.id,
                 function=tool_call.function,
                 arguments=tool_call.arguments,
-                result=_tool_result(result),
-                error=result.error,
+                view=tool_call.view,
+                pending=True,
                 timestamp=when,
                 working_start=working_start,
-                span_id=previous.span_id,
-                message_id=result.id,
+                span_id=event.span_id,
                 metadata={"source": RELAY_METADATA_KEY},
             )
-        )
-    return events
+            self._pending[tool_call.id] = pending
+            proposed.append(pending)
+        return proposed
+
+    def resolve(
+        self,
+        next_input: Sequence[inspect_ai.model.ChatMessage],
+        *,
+        at: datetime.datetime,
+    ) -> list[inspect_ai.event.ToolEvent]:
+        """The completed event of each pending call ``next_input``, a request sent at
+        ``at``, answers, in the order the calls were proposed."""
+        answers = {
+            message.tool_call_id: message
+            for message in next_input
+            if isinstance(message, inspect_ai.model.ChatMessageTool)
+            and message.tool_call_id
+        }
+        answered = [call_id for call_id in self._pending if call_id in answers]
+        completed: list[inspect_ai.event.ToolEvent] = []
+        for call_id in answered:
+            pending = self._pending.pop(call_id)
+            message = answers[call_id]
+            completed.append(
+                pending.model_copy(
+                    update={
+                        "pending": None,
+                        "result": _tool_result(message),
+                        "error": message.error,
+                        "completed": at,
+                        "working_time": (at - pending.timestamp).total_seconds(),
+                        "message_id": message.id,
+                    }
+                )
+            )
+        return completed
+
+    def claim(
+        self, names: Collection[str], arguments: Mapping[str, pydantic.JsonValue]
+    ) -> inspect_ai.event.ToolEvent | None:
+        """The earliest pending event of a call named one of ``names`` with exactly
+        ``arguments``, which is no longer pending here; None when there is none."""
+        for call_id, pending in self._pending.items():
+            if pending.function in names and pending.arguments == arguments:
+                del self._pending[call_id]
+                return pending
+        return None
+
+    def close(self, *, at: datetime.datetime) -> list[inspect_ai.event.ToolEvent]:
+        """The errored completion of each call still pending when the trial ended at
+        ``at``; none is pending after."""
+        pending, self._pending = self._pending, {}
+        return [
+            event.model_copy(
+                update={
+                    "pending": None,
+                    "error": inspect_ai.tool.ToolCallError(
+                        "unknown", _UNANSWERED_TOOL_CALL
+                    ),
+                    "completed": at,
+                    "working_time": (at - event.timestamp).total_seconds(),
+                }
+            )
+            for event in pending.values()
+        ]
 
 
 def _tool_result(

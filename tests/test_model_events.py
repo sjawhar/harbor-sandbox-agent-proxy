@@ -140,47 +140,129 @@ async def test_relay_facts_carry_the_phase_status_headers_and_stripped_items() -
     }
 
 
-async def test_each_tool_call_one_call_proposed_and_the_next_answered_is_a_tool_event() -> (
+async def test_each_tool_call_a_call_proposed_is_pending_until_a_later_request_answers_it() -> (
     None
 ):
+    """Through a real Claude Code agent phase: each tool call a response proposes is a
+    pending ``ToolEvent`` from the end of that call, completed under the same uuid by the
+    next request that carries its result, and never completed twice."""
     calls = _fixture_calls()
     events = [await _event(call) for call in calls]
+    tracker = model_events.ToolCallTracker()
 
-    for previous, following, call in zip(events, events[1:], calls[1:], strict=False):
-        tool_events = model_events.tool_events_between(previous, following.input)
+    for previous, following in zip(events, events[1:], strict=False):
+        pending = tracker.propose(previous)
+        done = tracker.resolve(following.input, at=following.timestamp)
 
         proposed = previous.output.message.tool_calls or []
-        assert [tool.id for tool in tool_events] == [
-            tool_call.id for tool_call in proposed
+        assert proposed
+        assert [tool.id for tool in pending] == [call.id for call in proposed]
+        assert [tool.function for tool in pending] == [
+            call.function for call in proposed
         ]
-        assert [tool.function for tool in tool_events] == [
-            tool_call.function for tool_call in proposed
+        assert [tool.arguments for tool in pending] == [
+            call.arguments for call in proposed
         ]
-        assert [tool.arguments for tool in tool_events] == [
-            tool_call.arguments for tool_call in proposed
-        ]
+        assert all(tool.pending is True for tool in pending)
+        assert all(tool.timestamp == previous.completed for tool in pending)
+        assert [tool.uuid for tool in done] == [tool.uuid for tool in pending]
         answers = {
             message.tool_call_id: message.text
             for message in following.input
             if isinstance(message, inspect_ai.model.ChatMessageTool)
         }
-        assert [tool.result for tool in tool_events] == [
-            answers[tool.id] for tool in tool_events
-        ]
-        assert all(tool.timestamp == previous.completed for tool in tool_events)
-        assert isinstance(call.request, dict)
-    # The turn that ends the agent's run proposed nothing.
-    assert model_events.tool_events_between(events[-1], []) == []
+        assert [tool.result for tool in done] == [answers[tool.id] for tool in done]
+        assert all(tool.pending is None for tool in done)
+        assert all(tool.completed == following.timestamp for tool in done)
+        assert previous.completed is not None
+        assert all(
+            tool.working_time
+            == (following.timestamp - previous.completed).total_seconds()
+            for tool in done
+        )
+        # A request that re-sends the same results completes nothing again.
+        assert tracker.resolve(following.input, at=following.timestamp) == []
+    # The turn that ends the agent's run proposed nothing, so nothing is left.
+    assert tracker.propose(events[-1]) == []
+    assert tracker.close(at=_T1) == []
 
 
-async def test_a_proposed_tool_call_the_next_request_does_not_answer_has_no_tool_event() -> (
+async def test_a_proposed_tool_call_no_request_answers_is_errored_when_the_trial_ends() -> (
     None
 ):
     calls = _fixture_calls()
     first = await _event(calls[0])
+    tracker = model_events.ToolCallTracker()
 
-    assert len(first.output.message.tool_calls or []) == 2
-    assert model_events.tool_events_between(first, first.input) == []
+    pending = tracker.propose(first)
+    assert len(pending) == 2
+    # The call's own request holds no result for its own proposals.
+    assert tracker.resolve(first.input, at=_T1) == []
+    errored = tracker.close(at=_T1)
+
+    assert [tool.uuid for tool in errored] == [tool.uuid for tool in pending]
+    for tool in errored:
+        assert tool.pending is None and tool.completed == _T1
+        assert tool.error is not None and tool.error.type == "unknown"
+        assert tool.error.message == (
+            "the trial ended before the agent answered the tool call"
+        )
+    assert tracker.close(at=_T1) == []
+
+
+def _proposing(*tool_calls: inspect_ai.tool.ToolCall) -> inspect_ai.event.ModelEvent:
+    return inspect_ai.event.ModelEvent(
+        model="anthropic/claude-x",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=inspect_ai.model.GenerateConfig(),
+        output=inspect_ai.model.ModelOutput(
+            model="claude-x",
+            choices=[
+                inspect_ai.model.ChatCompletionChoice(
+                    message=inspect_ai.model.ChatMessageAssistant(
+                        content="", tool_calls=list(tool_calls)
+                    ),
+                    stop_reason="tool_calls",
+                )
+            ],
+        ),
+        timestamp=_T0,
+        completed=_T1,
+    )
+
+
+def test_a_served_tool_claims_the_pending_proposal_it_answers() -> None:
+    """A served bridged tool takes the pending event of the proposal it runs: one named
+    as the tool is known, with the same arguments, the earliest first; a claimed
+    proposal is no longer pending, so no request completes it again."""
+    tracker = model_events.ToolCallTracker()
+    other, first, second = tracker.propose(
+        _proposing(
+            inspect_ai.tool.ToolCall(id="c0", function="bash", arguments={"x": 1}),
+            inspect_ai.tool.ToolCall(
+                id="c1", function="mcp__task-tools__ping", arguments={"text": "a"}
+            ),
+            inspect_ai.tool.ToolCall(
+                id="c2", function="mcp__task-tools__ping", arguments={"text": "a"}
+            ),
+        )
+    )
+    names = {"ping", "mcp__task-tools__ping", "mcp__task_tools__ping"}
+
+    assert tracker.claim(names, {"text": "b"}) is None
+    claimed = tracker.claim(names, {"text": "a"})
+    assert claimed is not None and claimed.uuid == first.uuid and claimed.id == "c1"
+    answered = tracker.resolve(
+        [
+            inspect_ai.model.ChatMessageTool(content="pong", tool_call_id="c1"),
+            inspect_ai.model.ChatMessageTool(content="pong", tool_call_id="c2"),
+        ],
+        at=_T1,
+    )
+    assert [tool.uuid for tool in answered] == [second.uuid]
+    assert [tool.uuid for tool in tracker.close(at=_T1)] == [other.uuid]
 
 
 async def test_a_400_call_is_an_errored_event_with_its_relay_facts() -> None:
@@ -835,33 +917,15 @@ async def test_a_missing_provider_sdk_propagates_out_of_the_conversion(
 
 def test_tool_event_keeps_an_image_returned_by_the_tool() -> None:
     """Collapsing the tool message to text would drop the screenshot a reader must show."""
-    tool_call = inspect_ai.tool.ToolCall(
-        id="call-1", function="screenshot", arguments={}
-    )
-    previous = inspect_ai.event.ModelEvent(
-        model="anthropic/claude-x",
-        input=[],
-        tools=[],
-        tool_choice="auto",
-        config=inspect_ai.model.GenerateConfig(),
-        output=inspect_ai.model.ModelOutput(
-            model="claude-x",
-            choices=[
-                inspect_ai.model.ChatCompletionChoice(
-                    message=inspect_ai.model.ChatMessageAssistant(
-                        content="", tool_calls=[tool_call]
-                    ),
-                    stop_reason="tool_calls",
-                )
-            ],
-        ),
-        timestamp=_T0,
-        completed=_T1,
+    tracker = model_events.ToolCallTracker()
+    _ = tracker.propose(
+        _proposing(
+            inspect_ai.tool.ToolCall(id="call-1", function="screenshot", arguments={})
+        )
     )
     image = inspect_ai.model.ContentImage(image="data:image/png;base64,AA==")
 
-    [event] = model_events.tool_events_between(
-        previous,
+    [event] = tracker.resolve(
         [
             inspect_ai.model.ChatMessageTool(
                 content=[inspect_ai.model.ContentText(text="captured"), image],
@@ -869,6 +933,7 @@ def test_tool_event_keeps_an_image_returned_by_the_tool() -> None:
                 function="screenshot",
             )
         ],
+        at=_T1,
     )
 
     assert event.result == [inspect_ai.model.ContentText(text="captured"), image]
