@@ -6,9 +6,11 @@ request to a host-side method table. ``relay_methods`` builds that table's four
 ``generate_*`` handlers. Each handler authenticates the caller, confines the request to
 the phase's tool surface, asks its injected ``Upstream`` for the destination and host
 credentials, returns the provider's response body, and hands one ``RelayCall`` per call
-to the caller's ``record`` callback. There is no Inspect ``Model`` and no eval loop: the
-agent's calls and the verifier's calls alike go through this one raw forwarder. An
-injected event sink receives the resulting records.
+to the caller's ``record`` callback. A call it forwards is first handed, as a
+``RelayCallStarted``, to the optional ``started`` callback, before the gateway sees it;
+its ``RelayCall`` later carries the same ``uuid``. There is no Inspect ``Model`` and no
+eval loop: the agent's calls and the verifier's calls alike go through this one raw
+forwarder. An injected event sink receives the resulting records.
 
 Trust boundary: the proxy listens on loopback inside the sandbox, which every uid in the
 sandbox can reach, so the sandbox client is NOT trusted. A caller is admitted only when it
@@ -94,7 +96,8 @@ not retried.
 
 Attempts and answers: a transient failure is retried until the call has made
 ``RelayPolicy.max_attempts`` attempts in all (4 by default; 1 gives the caller every
-answer, a retryable one too). Under ``RelayPolicy.usage_detail``, a 502 or 504 the
+answer, a retryable one too), and its record keeps how many it made
+(``RelayCall.attempts``). Under ``RelayPolicy.usage_detail``, a 502 or 504 the
 relay makes of a transport failure records that failure's class
 (``RelayCall.transport_failure``), each call whose host route names the declared model
 it matched records it (``RelayCall.caller_model``; ``default_route`` names none), and
@@ -123,6 +126,7 @@ import re
 import secrets
 import time
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -144,9 +148,12 @@ __all__ = [
     "PROVIDER_ERROR_KEY",
     "GenerateMethod",
     "PolicyGetter",
+    "RecordAbandoned",
     "RecordCall",
+    "RecordStarted",
     "RecordedByteCapReceipt",
     "RelayCall",
+    "RelayCallStarted",
     "RelayPhase",
     "RelayPolicy",
     "TransportFailure",
@@ -433,6 +440,39 @@ def _is_empty(value: object) -> bool:
     return value == {}
 
 
+def _is_one(value: object) -> bool:
+    return value == 1
+
+
+def _new_uuid() -> str:
+    return str(uuid4())
+
+
+class RelayCallStarted(pydantic.BaseModel):
+    """A call the forwarder admitted and is about to send to the gateway.
+
+    It holds what the call's ``RelayCall`` will record about its request, under the same
+    ``uuid``: its phase, the time it reached the relay, its method, provider, dialect and
+    upstream model, the body as confined and normalized (the body the gateway receives)
+    and the upstream headers without their auth header. A call the relay refuses before
+    forwarding (a wrong key, a confinement, route or cap refusal) is never started.
+    """
+
+    model_config: ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(
+        extra="forbid", frozen=True
+    )
+
+    uuid: str
+    phase: RelayPhase
+    ts_request: datetime.datetime
+    method: str
+    provider: str
+    dialect: RequestDialect
+    model: str | None
+    request: pydantic.JsonValue
+    headers: dict[str, str]
+
+
 class RelayCall(pydantic.BaseModel):
     """One request/response pair the forwarder exchanged with the gateway, or refused.
 
@@ -464,6 +504,12 @@ class RelayCall(pydantic.BaseModel):
     four out while it holds its default (``exclude_if``), so a call that carries none of
     them serializes without their keys, at no extra cost (the recorded-byte cap and a
     usage line's ``recorded_bytes`` count those bytes).
+
+    ``attempts`` is how many attempts the forwarder made upstream (at most
+    ``RelayPolicy.max_attempts``); a record leaves it out while it is 1, as it is for a
+    call answered on its first attempt and for a call refused before forwarding, which
+    made none. ``uuid`` identifies the call: a forwarded call's ``RelayCallStarted``
+    carries the same, and so does each Inspect event of the call. It is always written.
 
     Under ``usage_detail`` too, a Messages stream that ends in an error event, fails to
     assemble or meets a transport error keeps in ``response``, beside its error body's
@@ -506,10 +552,19 @@ class RelayCall(pydantic.BaseModel):
         default=None, exclude_if=_is_none
     )
     response_id: str | None = pydantic.Field(default=None, exclude_if=_is_none)
+    attempts: int = pydantic.Field(default=1, ge=1, exclude_if=_is_one)
+    uuid: str = pydantic.Field(default_factory=_new_uuid)
 
 
 # Receives each call the relay exchanged or refused, as the call completes.
 type RecordCall = Callable[[RelayCall], Awaitable[None]]
+
+# Receives each call the relay is about to forward, before the gateway sees it.
+type RecordStarted = Callable[[RelayCallStarted], Awaitable[None]]
+
+# Receives a started call that ended without a record (an error that is not the
+# gateway's, or a cancellation), with that error, before it propagates.
+type RecordAbandoned = Callable[[RelayCallStarted, BaseException], Awaitable[None]]
 
 # The current phase and its policy, read on every call, so a phase swap needs no restart.
 type PolicyGetter = Callable[[], tuple[RelayPhase, RelayPolicy]]
@@ -545,6 +600,8 @@ class _Forwarder:
     record: RecordCall
     client: httpx.AsyncClient
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None
+    started: RecordStarted | None = None
+    abandoned: RecordAbandoned | None = None
     usage: dict[RelayPhase, _PhaseUsage] = dataclasses.field(
         default_factory=lambda: {"agent": _PhaseUsage(), "verifier": _PhaseUsage()}
     )
@@ -574,14 +631,20 @@ def relay_methods(
     record: RecordCall,
     client: httpx.AsyncClient,
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None = None,
+    started: RecordStarted | None = None,
+    abandoned: RecordAbandoned | None = None,
 ) -> dict[str, GenerateMethod]:
-    """Build the four handlers, optionally reporting one recorded-cap receipt per phase."""
+    """Build the four handlers, optionally reporting one recorded-cap receipt per phase,
+    each call they are about to forward (``started``) and each started call that ends
+    without a record (``abandoned``)."""
     forwarder = _Forwarder(
         policy=policy,
         route=route,
         record=record,
         client=client,
         record_terminal_receipt=record_terminal_receipt,
+        started=started,
+        abandoned=abandoned,
     )
     endpoints = (
         _Endpoint(
@@ -648,6 +711,7 @@ class _Call:
         self._incoming: dict[str, str] | None = incoming_headers
         self._ts_request: datetime.datetime = datetime.datetime.now(datetime.UTC)
         self._start: float = time.monotonic()
+        self._uuid: str = _new_uuid()
         # The selected declaration decides the model name, provider route and record. It is
         # resolved after confinement inside ``forward`` so an invalid model becomes the
         # proxy's provider-shaped refusal rather than escaping the handler.
@@ -738,19 +802,10 @@ class _Call:
                 stripped=stripped,
             )
 
-        # 5) Forward with bounded retries. A transport/timeout failure maps to 502/504.
+        # 5) Announce the call, then forward it with bounded retries (``_send``).
         recorded = False
         try:
-            answer = await _send_with_retries(
-                method,
-                self._forwarder.client,
-                url,
-                body,
-                headers,
-                self._endpoint,
-                max_attempts=self._policy.max_attempts,
-                detail=self._policy.usage_detail,
-            )
+            answer = await self._send(url, body, headers, recorded_headers)
             status, resp_body = answer.status, answer.body
             response_headers = _recorded_response_headers(
                 answer.headers, self._policy.recorded_response_headers
@@ -785,6 +840,52 @@ class _Call:
         finally:
             if not recorded:
                 self._release_reservation(reservation_bytes)
+
+    async def _send(
+        self,
+        url: str,
+        body: dict[str, pydantic.JsonValue],
+        headers: dict[str, str],
+        recorded_headers: dict[str, str],
+    ) -> _Answer:
+        """Announce the call to ``started``, then forward it with bounded retries; a
+        transport/timeout failure maps to 502/504.
+
+        A ``started`` callback that fails raises out of the handler before anything is
+        sent, as a ``record`` that fails does. Any other error, or a cancellation, after
+        the call was started is passed to ``abandoned`` with the started call, shielded,
+        and then propagates: the call has no record."""
+        announced: RelayCallStarted | None = None
+        if self._forwarder.started is not None:
+            announced = RelayCallStarted(
+                uuid=self._uuid,
+                phase=self._phase,
+                ts_request=self._ts_request,
+                method=self._endpoint.method,
+                provider=self._endpoint.provider.value,
+                dialect=self._endpoint.dialect,
+                model=self._model,
+                request=body,
+                headers=recorded_headers,
+            )
+            await self._forwarder.started(announced)
+        try:
+            return await _send_with_retries(
+                self._endpoint.method,
+                self._forwarder.client,
+                url,
+                body,
+                headers,
+                self._endpoint,
+                max_attempts=self._policy.max_attempts,
+                detail=self._policy.usage_detail,
+            )
+        except BaseException as error:
+            abandoned = self._forwarder.abandoned
+            if announced is not None and abandoned is not None:
+                with anyio.CancelScope(shield=True):
+                    await abandoned(announced, error)
+            raise
 
     async def _refuse(
         self,
@@ -852,6 +953,8 @@ class _Call:
             response_headers=response_headers or {},
             transport_failure=transport_failure,
             response_id=response_id,
+            attempts=1 if answer is None else answer.attempts,
+            uuid=self._uuid,
         )
         await self._forwarder.record(call)
         actual_bytes = len(call.model_dump_json().encode("utf-8"))
@@ -915,7 +1018,8 @@ class _Call:
 class _Answer:
     """The final answer to one forwarded call: the upstream's, or the relay's own 502/504
     for a transport failure, with that failure's class and, when the error came after
-    the response opened, that response's ``headers``. When the call records its detail
+    the response opened, that response's ``headers``; ``attempts`` is how many attempts
+    the call made to get it. When the call records its detail
     (``RelayPolicy.usage_detail``), ``response_id`` is the id a Messages stream's
     ``message_start`` named, and ``reported`` what the stream reported about its message
     before it failed (``_failed_stream_report``): each is kept when the stream ends in
@@ -928,6 +1032,7 @@ class _Answer:
     transport_failure: TransportFailure | None = None
     response_id: str | None = None
     reported: dict[str, pydantic.JsonValue] = dataclasses.field(default_factory=dict)
+    attempts: int = 1
 
 
 async def _send_with_retries(
@@ -941,7 +1046,8 @@ async def _send_with_retries(
     max_attempts: int,
     detail: bool,
 ) -> _Answer:
-    """POST ``body`` in at most ``max_attempts`` attempts; return the final answer.
+    """POST ``body`` in at most ``max_attempts`` attempts; return the final answer and
+    how many attempts it took.
 
     Streams the request and assembles the complete response whenever the agent's own
     request asks for one (``stream`` true) or the provider is Google, whose handler is
@@ -978,12 +1084,14 @@ async def _send_with_retries(
             else:
                 answer = await _send_unstreamed(method, client, url, body, headers)
         except httpx.HTTPError as exc:
-            last_transport = _transport_answer(method, exc)
+            last_transport = dataclasses.replace(
+                _transport_answer(method, exc), attempts=attempt + 1
+            )
         else:
             status = answer.status
             retryable = status in _RETRY_STATUSES or 500 <= status < 600
             if not retryable or attempt == max_attempts - 1:
-                return answer
+                return dataclasses.replace(answer, attempts=attempt + 1)
             await anyio.sleep(_retry_delay(attempt, answer.retry_after))
             continue
         if attempt == max_attempts - 1:

@@ -61,6 +61,7 @@ import pathlib
 import re
 from typing import TYPE_CHECKING, Literal, override
 
+import anyio
 import httpx
 import pydantic
 import pytest
@@ -191,6 +192,7 @@ class _Outcome:
     result: _Json
     calls: list[relay.RelayCall]
     token: _Token
+    started: list[relay.RelayCallStarted]
 
     @property
     def forwarded(self) -> _Json:
@@ -215,13 +217,18 @@ async def _call(
     token: _Token | None = None,
     policy: relay.RelayPolicy | None = None,
     route: RouteCall | None = None,
+    started: list[relay.RelayCallStarted] | None = None,
 ) -> _Outcome:
     the_token = token if token is not None else _Token()
     recorder = _Recorder(responder)
     calls: list[relay.RelayCall] = []
+    announced = started if started is not None else []
 
     async def record(call: relay.RelayCall) -> None:
         calls.append(call)
+
+    async def start(call: relay.RelayCallStarted) -> None:
+        announced.append(call)
 
     # Every call authenticates with the caller key by default; a test overrides the header
     # to exercise a forged caller.
@@ -233,10 +240,11 @@ async def _call(
             lambda: ("agent", the_policy),
             host_route,
             record=record,
+            started=start,
             client=client,
         )
         result = await methods[method](body, sent_headers)
-    return _Outcome(recorder, result, calls, the_token)
+    return _Outcome(recorder, result, calls, the_token, announced)
 
 
 def test_provider_error_key_is_inspects_own() -> None:
@@ -481,6 +489,98 @@ async def test_a_record_callback_that_fails_raises_out_of_the_handler() -> None:
             await methods["generate_anthropic"](
                 {"model": "m"}, {"x-api-key": _CALLER_KEY}
             )
+
+
+async def test_a_started_callback_that_fails_raises_before_anything_is_sent() -> None:
+    """A lost pending event is a broken runner too: the handler raises before the call
+    reaches the gateway and records nothing, and the call gives its cap reservation
+    back, so the phase's next call is still admitted."""
+    recorder = _Recorder(_responds(200, {"ok": True}))
+    recorded: list[relay.RelayCall] = []
+    announced: list[relay.RelayCallStarted] = []
+
+    async def record(call: relay.RelayCall) -> None:
+        recorded.append(call)
+
+    async def started(call: relay.RelayCallStarted) -> None:
+        announced.append(call)
+        if len(announced) == 1:
+            raise OSError(f"cannot start {call.method}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        generate = relay.relay_methods(
+            lambda: ("agent", _policy(max_calls=1)),
+            _route(_Token()),
+            record=record,
+            started=started,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": _CALLER_KEY}
+        with pytest.raises(OSError, match="cannot start generate_anthropic"):
+            await generate({"model": "m"}, key)
+        sent_before_the_second_call = len(recorder.requests)
+        answer = await generate({"model": "m"}, key)
+
+    assert sent_before_the_second_call == 0
+    assert answer == {"ok": True}
+    assert len(recorder.requests) == 1
+    assert [call.uuid for call in recorded] == [announced[1].uuid]
+
+
+async def test_a_started_call_that_raises_or_is_cancelled_before_its_record_is_abandoned() -> (
+    None
+):
+    """After the forwarder started a call, an error that is not the gateway's or a
+    cancellation before the call's record reaches the ``abandoned`` callback with the
+    started call and the error, shielded from the cancellation, and then propagates. A
+    call that reaches its record is never abandoned."""
+    abandoned: list[tuple[str, str]] = []
+    announced: list[relay.RelayCallStarted] = []
+    mode: dict[str, object] = {"value": "answer"}
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        if mode["value"] == "raise":
+            raise RuntimeError("not a transport error")
+        scope = mode.get("scope")
+        if isinstance(scope, anyio.CancelScope):
+            scope.cancel()
+            await anyio.sleep(1)
+        return httpx.Response(200, json={"content": []})
+
+    async def record(call: relay.RelayCall) -> None:
+        del call
+
+    async def started(call: relay.RelayCallStarted) -> None:
+        announced.append(call)
+
+    async def abandon(call: relay.RelayCallStarted, error: BaseException) -> None:
+        await anyio.sleep(0)  # a checkpoint a cancelled scope raises at, unshielded
+        abandoned.append((call.uuid, type(error).__name__))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay.relay_methods(
+            lambda: ("agent", _policy()),
+            _route(_Token()),
+            record=record,
+            started=started,
+            abandoned=abandon,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": _CALLER_KEY}
+        _ = await generate({"model": "m"}, key)
+        mode["value"] = "raise"
+        with pytest.raises(RuntimeError, match="not a transport error"):
+            await generate({"model": "m"}, key)
+        mode["value"] = "cancel"
+        with anyio.CancelScope() as scope:
+            mode["scope"] = scope
+            await generate({"model": "m"}, key)
+
+    assert scope.cancelled_caught
+    assert abandoned == [
+        (announced[1].uuid, "RuntimeError"),
+        (announced[2].uuid, "CancelledError"),
+    ]
 
 
 # --- streaming --------------------------------------------------------------------------
@@ -1301,6 +1401,141 @@ async def test_transport_failure_becomes_a_502_after_retries() -> None:
     assert outcome.error["status"] == 502
     assert len(outcome.recorder.requests) == 4
     assert [call.status for call in outcome.calls] == [502]
+
+
+def _scripted(*statuses: int | None) -> Callable[[httpx.Request], httpx.Response]:
+    """An upstream that answers ``statuses`` in order, one per attempt; ``None`` is a
+    connection that cannot be made."""
+    left = list(statuses)
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        status = left.pop(0)
+        if status is None:
+            raise httpx.ConnectError("gateway unreachable")
+        if status == 200:
+            return httpx.Response(200, json={"content": []})
+        return httpx.Response(status, json={"error": {"message": "slow down"}})
+
+    return upstream
+
+
+async def test_each_call_records_how_many_attempts_it_made() -> None:
+    """A call keeps the attempts it made upstream, whatever its last answer was; a call
+    answered on its first attempt leaves the count out of its record, so it serializes as
+    a 0.2.0 call did. Each call is started once, however many attempts it makes."""
+    answered = await _call("generate_anthropic", {"model": "m"}, _scripted(200))
+    rejected = await _call("generate_anthropic", {"model": "m"}, _scripted(400))
+    retried = await _call("generate_anthropic", {"model": "m"}, _scripted(429, 200))
+    exhausted = await _call(
+        "generate_anthropic",
+        {"model": "m"},
+        _scripted(503, 503),
+        policy=_policy(max_attempts=2),
+    )
+    unreached = await _call(
+        "generate_anthropic", {"model": "m"}, _scripted(None, None, None, None)
+    )
+
+    attempts = [
+        [call.attempts for call in outcome.calls]
+        for outcome in (answered, rejected, retried, exhausted, unreached)
+    ]
+    assert attempts == [[1], [1], [2], [2], [4]]
+    assert "attempts" not in json.loads(answered.calls[0].model_dump_json())
+    assert json.loads(retried.calls[0].model_dump_json())["attempts"] == 2
+    assert [len(outcome.started) for outcome in (answered, retried, unreached)] == [
+        1,
+        1,
+        1,
+    ]
+
+
+async def test_a_forwarded_call_is_started_before_it_is_sent_under_its_records_uuid() -> (
+    None
+):
+    """The forwarder announces each call it is about to send with what its record will say
+    about the request: the same uuid, phase, time, method, provider, dialect and model, the
+    body as confined (a server tool stripped) and the upstream headers without their auth
+    header."""
+    started: list[relay.RelayCallStarted] = []
+    announced_when_sent: list[int] = []
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        announced_when_sent.append(len(started))
+        return httpx.Response(200, json={"content": []})
+
+    body: _Json = {
+        "model": "claude-x",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+    }
+    outcome = await _call(
+        "generate_anthropic",
+        body,
+        upstream,
+        headers={"anthropic-beta": "feature-1"},
+        started=started,
+    )
+
+    [announced] = outcome.started
+    [call] = outcome.calls
+    assert announced_when_sent == [1]
+    assert announced.uuid == call.uuid
+    assert (
+        announced.phase,
+        announced.ts_request,
+        announced.method,
+        announced.provider,
+        announced.dialect,
+        announced.model,
+    ) == (
+        call.phase,
+        call.ts_request,
+        call.method,
+        call.provider,
+        call.dialect,
+        call.model,
+    )
+    assert announced.request == call.request == outcome.forwarded
+    assert "tools" not in outcome.forwarded
+    assert announced.headers == call.headers
+    assert announced.headers["anthropic-beta"] == "feature-1"
+    assert not {name.lower() for name in announced.headers} & {
+        "x-api-key",
+        "authorization",
+    }
+
+
+async def test_a_call_refused_before_forwarding_is_never_started() -> None:
+    """A refused call never reaches the gateway, so it is never started; its record still
+    has a uuid of its own, which its errored event takes."""
+    forged = await _call(
+        "generate_anthropic",
+        {"model": "m"},
+        _responds(200, {"content": []}),
+        headers={"x-api-key": "wrong"},
+    )
+    undeclared = await _call(
+        "generate_anthropic", {"model": "undeclared"}, _responds(200, {"content": []})
+    )
+    oversized = await _call(
+        "generate_anthropic",
+        {"model": "m"},
+        _responds(200, {"content": []}),
+        policy=_policy(max_request_bytes=1),
+    )
+
+    outcomes = (forged, undeclared, oversized)
+    assert [outcome.started for outcome in outcomes] == [[], [], []]
+    assert [outcome.recorder.requests for outcome in outcomes] == [[], [], []]
+    assert [
+        call.refused is not None for outcome in outcomes for call in outcome.calls
+    ] == [
+        True,
+        True,
+        True,
+    ]
+    assert len({call.uuid for outcome in outcomes for call in outcome.calls}) == 3
 
 
 async def test_timeout_becomes_a_504() -> None:

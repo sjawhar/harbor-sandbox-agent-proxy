@@ -35,10 +35,12 @@ class RelayOutcome:
     ``counts`` holds ``agent_calls`` and ``verifier_calls`` (the recorded calls of each
     phase), ``refused_calls`` (a refused caller, which has no event),
     ``unconverted_calls`` (a call whose caller got the gateway's answer, but whose request
-    or response does not convert) and ``failed_calls`` (every other call with an errored
-    event). ``answered_agent_calls`` counts the answered agent calls whose event converted,
-    so it leaves out each unconverted call; in full recording, these are the calls the
-    conversation selector saw.
+    or response does not convert), ``failed_calls`` (every other call with an errored
+    event) and ``unanswered_calls`` (a call the relay forwarded that the gateway had not
+    answered when the trial ended, which has no call record). ``answered_agent_calls``
+    counts the answered agent calls whose event converted, so it leaves out each
+    unconverted call; in full recording, these are the calls the conversation selector
+    saw.
     """
 
     mode: Literal["relay", "runner-loop"]
@@ -57,7 +59,26 @@ class RelayOutcome:
 
 
 class EventSink(Protocol):
-    """Receive the Inspect events and completed outcome for one trial."""
+    """Receive the Inspect events and completed outcome for one trial.
+
+    ``started`` receives a pending event (``pending`` true) when the work it stands for
+    begins: a model call the relay is about to forward, a tool call an answered agent
+    call proposed or a bridged tool the agent runs, a sandbox command or file transfer
+    Harbor makes. ``record`` receives each completed event; one that completes a pending
+    event has the same ``uuid`` and replaces it, and every pending event is completed by
+    the time ``close`` is called. A later ``record`` with the same ``uuid`` supersedes an
+    earlier completed one: the end of the agent's turn completes what it left running as
+    an error, and a call or tool that finishes after all completes it again. An event
+    that had no pending one reaches ``record`` alone. ``close`` receives the outcome
+    once; its ``events`` hold each event's last revision, where its first one was.
+
+    A sink must not call back into the relay (``TrialRelay.record``, ``close`` or
+    ``end_agent_phase``) from these methods: the relay writes the errors a turn or the
+    trial ends with while it holds a lock that those wait for, so such a call would
+    never return.
+    """
+
+    async def started(self, event: inspect_ai.event.Event) -> None: ...
 
     async def record(self, event: inspect_ai.event.Event) -> None: ...
 
@@ -70,6 +91,10 @@ class JsonOutcomeSink:
 
     trial: TrialIdentity
     protected: Callable[[], Collection[str]]
+
+    async def started(self, event: inspect_ai.event.Event) -> None:
+        """Accept a pending event; the outcome holds only completed events."""
+        del event
 
     async def record(self, event: inspect_ai.event.Event) -> None:
         """Accept a live event; the completed outcome supplies the persisted event list."""

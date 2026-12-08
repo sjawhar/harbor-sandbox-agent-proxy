@@ -15,8 +15,8 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable, Collection, Sequence
-from typing import Awaitable
+from collections.abc import Callable, Collection, Generator, Sequence
+from typing import Awaitable, Final
 from uuid import uuid4
 
 import anyio
@@ -40,8 +40,10 @@ from .relay import (
     GATEWAY_TIMEOUT,
     RecordedByteCapReceipt,
     RelayCall,
+    RelayCallStarted,
     RelayPhase,
     RelayPolicy,
+    bridged_tool_prefixes,
     mint_caller_key,
     relay_methods,
 )
@@ -88,7 +90,29 @@ class TrialRelay:
             "failed_calls": 0,
             "refused_calls": 0,
             "unconverted_calls": 0,
+            "unanswered_calls": 0,
         }
+    )
+    # Each call the forwarder started whose record has not arrived yet, by its uuid.
+    _pending: dict[str, RelayCallStarted] = dataclasses.field(default_factory=dict)
+    # Each agent call the end of its turn completed as unanswered whose record may
+    # still arrive.
+    _ended_unanswered: set[str] = dataclasses.field(default_factory=set)
+    # Held while the relay writes the errors of what a turn or the trial ended with; a
+    # late completion of one of them waits for it, so it is written last.
+    _completing: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    # The task ``close`` writes the trial-end errors in, held so a cancelled ``close``
+    # leaves it running to the end.
+    _final_writes: asyncio.Future[None] | None = None
+    # Each event kept in ``events``, by uuid: its index there.
+    _event_index: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The agent's proposed tool calls no request has answered yet.
+    _tools: model_events.ToolCallTracker = dataclasses.field(
+        default_factory=model_events.ToolCallTracker
+    )
+    # Each served bridged tool call still running, by its event's uuid.
+    _running_tools: dict[str, inspect_ai.event.ToolEvent] = dataclasses.field(
+        default_factory=dict
     )
     _dropped_betas: set[str] = dataclasses.field(default_factory=set)
     _terminal_receipts: dict[RelayPhase, RecordedByteCapReceipt] = dataclasses.field(
@@ -174,10 +198,12 @@ class TrialRelay:
         self._proxy_task = task
 
     async def end_agent_phase(self) -> None:
-        """Swap credentials and select the conversation the verifier may inspect."""
+        """Swap credentials, complete what the agent's turn left pending, and select the
+        conversation the verifier may inspect."""
         self.phase = "verifier"
         self.verifier_key = mint_caller_key()
         self._caller_keys.add(self.verifier_key)
+        await self._complete_pending(_TURN_ENDED)
         selected = self._selector.selected
         if self.config.record == "usage":
             self.refusal_reason = "the conversation is not recorded in usage mode"
@@ -231,7 +257,13 @@ class TrialRelay:
         self.refusal_reason = None
 
     async def close(self) -> RelayOutcome:
-        """Stop the proxy and return every fact the host-side environment needs."""
+        """Stop the proxy and return every fact the host-side environment needs.
+
+        Whatever is still pending then (a call the forwarder started whose record never
+        came, a proposed tool call, a served tool) is completed as an errored event the
+        sink records; such a call is counted in ``unanswered_calls``. Those writes run
+        as a task of their own, shielded: when ``close`` is cancelled, the cancellation
+        propagates at once and the writes still finish."""
         task, self._proxy_task = self._proxy_task, None
         stop, self._proxy_stop = self._proxy_stop, None
         if stop is not None:
@@ -253,7 +285,138 @@ class TrialRelay:
                     "phase": self.phase,
                     "error": repr(error),
                 }
+        self._final_writes = asyncio.ensure_future(self._complete_pending(_TRIAL_ENDED))
+        await asyncio.shield(self._final_writes)
         return self._outcome()
+
+    async def _complete_pending(self, ended: _Ending) -> None:
+        """Complete, as errored events naming ``ended``, the proposed tool calls no
+        request answered, the served tools still running, and the started calls with no
+        record (each counted in ``unanswered_calls``): at the end of the agent's turn
+        only the agent's calls, at the end of the trial every one.
+
+        It writes while it holds ``_completing``: a call or tool it took that finishes
+        after all waits for that lock, so its completion is written after, and
+        supersedes, the error. Each is taken from its registry just before its own
+        write, so one answered meanwhile is skipped, and one whose write is cancelled is
+        put back, with every one not yet taken left in place, for ``close`` to
+        complete."""
+        async with self._completing:
+            at = datetime.datetime.now(datetime.UTC)
+            for call_id in self._tools.unanswered():
+                proposal = self._tools.take(call_id)
+                if proposal is None:
+                    continue
+                try:
+                    with self._keeping_failure():
+                        await self._record_event(
+                            model_events.unanswered_tool_event(
+                                proposal, at=at, reason=ended.tool_call
+                            )
+                        )
+                except BaseException:
+                    self._tools.restore(proposal)
+                    raise
+            for key in list(self._running_tools):
+                running = self._running_tools.pop(key, None)
+                if running is None:
+                    continue
+                try:
+                    with self._keeping_failure():
+                        await self._record_event(
+                            _unfinished(running, at=at, reason=ended.tool)
+                        )
+                except BaseException:
+                    self._running_tools[key] = running
+                    raise
+            for started in list(self._pending.values()):
+                if ended is _TURN_ENDED and started.phase != "agent":
+                    continue
+                if self._pending.pop(started.uuid, None) is None:
+                    continue
+                if ended is _TURN_ENDED:
+                    self._ended_unanswered.add(started.uuid)
+                try:
+                    await self._complete_unanswered(started, at=at, error=ended.call)
+                except BaseException:
+                    self._pending[started.uuid] = started
+                    self._ended_unanswered.discard(started.uuid)
+                    self._counts["unanswered_calls"] -= 1
+                    raise
+
+    async def _complete_unanswered(
+        self, started: RelayCallStarted, *, at: datetime.datetime, error: str
+    ) -> None:
+        self._counts["unanswered_calls"] += 1
+        with self._keeping_failure():
+            await self._record_event(
+                await model_events.unanswered_model_event(started, at=at, error=error)
+            )
+
+    async def abandoned(self, started: RelayCallStarted, error: BaseException) -> None:
+        """Complete, at once, the pending event of a call the forwarder started that
+        ended without a record: its handler raised an error that is not the gateway's,
+        or was cancelled. It counts in ``unanswered_calls``; a sink failure is kept in
+        ``record_error``, so the call's own error is the one that propagates."""
+        if self._pending.pop(started.uuid, None) is None:
+            return  # the end of the agent's turn already completed it
+        reason = (
+            "the relay failed before the gateway answered: "
+            + f"{type(error).__name__}: {str(error)[:500]}"
+            if isinstance(error, Exception)
+            else "the call was cancelled before the gateway answered"
+        )
+        await self._complete_unanswered(
+            started, at=datetime.datetime.now(datetime.UTC), error=reason
+        )
+
+    @contextlib.contextmanager
+    def _keeping_failure(self) -> Generator[None]:
+        """Log a sink failure to record an event the relay completes on its own (at the
+        end of a turn or the trial, or of an abandoned call) and keep the first one in
+        ``record_error``, as ``record`` does, without raising it: the outcome must still
+        be returned, and an abandoned call's own error must propagate."""
+        try:
+            yield
+        except Exception as error:
+            logger.warning(
+                "The trial relay could not record an event it completed", exc_info=True
+            )
+            if self.record_error is None:
+                self.record_error = error
+
+    async def _start_event(self, event: inspect_ai.event.Event) -> None:
+        """Pass a pending event to the sink, preserving its first failure."""
+        try:
+            await self.sink.started(event)
+        except Exception as error:
+            if self.record_error is None:
+                self.record_error = error
+            raise
+
+    async def _record_event(self, event: inspect_ai.event.Event) -> None:
+        """Keep a completed event in full mode (``_keep``) and pass it to the sink,
+        preserving the sink's first failure."""
+        self._keep(event)
+        try:
+            await self.sink.record(event)
+        except Exception as error:
+            if self.record_error is None:
+                self.record_error = error
+            raise
+
+    def _keep(self, event: inspect_ai.event.Event) -> None:
+        """Keep a completed event in full mode: a revision of one already kept (the
+        same uuid) replaces it where it is, so the outcome holds each event once."""
+        if self.config.record != "full":
+            return
+        key = str(event.uuid)
+        index = self._event_index.get(key)
+        if index is None:
+            self._event_index[key] = len(self.events)
+            self.events.append(event)
+        else:
+            self.events[index] = event
 
     def _outcome(self) -> RelayOutcome:
         return RelayOutcome(
@@ -336,6 +499,8 @@ class TrialRelay:
                                 record=self.record,
                                 client=client,
                                 record_terminal_receipt=self.record_terminal_receipt,
+                                started=self.started,
+                                abandoned=self.abandoned,
                             ),
                             port=self.port,
                             bridged_tools=self._bridged_tools,
@@ -374,6 +539,7 @@ class TrialRelay:
                             server=server.name,
                             phase=lambda: self.phase,
                             refused=self._record_refused_tool_call,
+                            served=self._serve_tool,
                         )
                         for tool in tools
                         if inspect_ai.tool.ToolDef(tool).name
@@ -383,6 +549,85 @@ class TrialRelay:
                 )
             )
         return specs
+
+    async def _serve_tool(
+        self,
+        server: str,
+        function: str,
+        arguments: dict[str, pydantic.JsonValue],
+        run: Callable[[], Awaitable[inspect_ai.tool.ToolResult]],
+    ) -> inspect_ai.tool.ToolResult:
+        """Run a bridged tool the agent called in its turn, recording it as a pending
+        ``ToolEvent`` while it runs and completed when it returns or raises.
+
+        When an answered agent call proposed this call (a tool call under a name this
+        server's tool is known by, with the same arguments), the served call completes
+        that proposal's pending event instead of starting one, so one tool call is one
+        event. Recorded in either mode; full mode also keeps it in ``events``."""
+        began = datetime.datetime.now(datetime.UTC)
+        facts = {model_events.RELAY_METADATA_KEY: {"phase": "agent", "server": server}}
+        proposal = self._tools.claim(_served_names(server, function), arguments)
+        if proposal is None:
+            running = inspect_ai.event.ToolEvent(
+                id=str(uuid4()),
+                function=function,
+                arguments=arguments,
+                pending=True,
+                timestamp=began,
+                metadata=facts,
+            )
+            await self._start_event(running)
+        else:
+            running = proposal.model_copy(
+                update={
+                    "timestamp": began,
+                    "metadata": {**(proposal.metadata or {}), **facts},
+                }
+            )
+        self._running_tools[str(running.uuid)] = running
+        try:
+            result = await run()
+        except BaseException as error:
+            failure = (
+                inspect_ai.tool.ToolCallError("unknown", str(error))
+                if isinstance(error, Exception)
+                else inspect_ai.tool.ToolCallError(
+                    "cancelled", "the tool call was cancelled before it returned"
+                )
+            )
+            with anyio.CancelScope(shield=True):
+                await self._finish_tool(running, error=failure)
+            raise
+        await self._finish_tool(running, result=result)
+        return result
+
+    async def _finish_tool(
+        self,
+        running: inspect_ai.event.ToolEvent,
+        *,
+        result: inspect_ai.tool.ToolResult = "",
+        error: inspect_ai.tool.ToolCallError | None = None,
+    ) -> None:
+        """Complete a served tool's event. One the end of the agent's turn already
+        took is completed again once that end has written its error (``_completing``),
+        so this outcome supersedes the error; when that end was cancelled and put the
+        tool back, it is taken again, so ``close`` does not error it after."""
+        key = str(running.uuid)
+        late = self._running_tools.pop(key, None) is None
+        async with self._completing if late else contextlib.nullcontext():
+            self._running_tools.pop(key, None)
+            finished = datetime.datetime.now(datetime.UTC)
+            await self._record_event(
+                running.model_copy(
+                    update={
+                        "pending": None,
+                        "result": result,
+                        "error": error,
+                        "completed": finished,
+                        "working_time": (finished - running.timestamp).total_seconds(),
+                    }
+                )
+            )
 
     async def _record_refused_tool_call(
         self, event: inspect_ai.event.ToolEvent
@@ -396,7 +641,7 @@ class TrialRelay:
             }
             self._append_usage_line(
                 {
-                    "call_id": uuid4().hex,
+                    "call_id": event.uuid,
                     "call_id_source": "generated",
                     "trial": self.trial.name,
                     "phase": self.phase,
@@ -406,7 +651,7 @@ class TrialRelay:
                 }
             )
             return
-        self.events.append(event)
+        self._keep(event)
         await self.sink.record(event)
 
     def _append_usage_line(self, line: dict[str, object]) -> None:
@@ -460,8 +705,8 @@ class TrialRelay:
         return error_type
 
     async def _record_usage(self, call: RelayCall) -> None:
-        """Count one call, pass its model event to the sink live, and append its token
-        usage to usage.jsonl; keep no call or event in memory.
+        """Count one call, pass its model event and the tool calls it proposes to the sink
+        live, and append its token usage to usage.jsonl; keep no call or event in memory.
 
         A call counts as ``record`` counts it in full mode: one the gateway answered but
         whose request or response does not convert counts in ``unconverted_calls``, not
@@ -491,17 +736,21 @@ class TrialRelay:
                 self._counts["refused_calls"] += 1
             else:
                 error_type = self._count_failure(event)
-                if (
+                proposing = (
                     self.phase == "agent"
                     and call.phase == "agent"
                     and model_events.answered_body(call) is not None
                     and error_type is None
-                ):
+                )
+                if proposing:
                     self._answered_agent_calls += 1
                 usage = event.output.usage
                 if usage is None and event.error is not None:
                     usage = await _error_usage(call)
                 await self.sink.record(event)
+                if proposing:
+                    for tool in self._tools.propose(event):
+                        await self.sink.started(tool)
             line: dict[str, object] = {
                 **_call_id(call),
                 "dialect": _dialect(call),
@@ -529,8 +778,48 @@ class TrialRelay:
         """Keep at most the first recorded-byte-cap receipt for each phase."""
         self._terminal_receipts.setdefault(receipt.phase, receipt)
 
+    async def started(self, started: RelayCallStarted) -> None:
+        """Pass the pending model event of a call the forwarder is about to send to the
+        sink, in either record mode, and hold the call until its record completes it.
+
+        In the agent's turn, an agent call's request first completes each proposed tool
+        call it carries the result of: the agent answered them by sending it.
+
+        The first sink failure is preserved and re-raised, as ``record`` does; a call
+        whose pending event the sink refused is not held, since it is never sent."""
+        try:
+            event = await model_events.pending_model_event(started)
+        except Exception as error:
+            if self.record_error is None:
+                self.record_error = error
+            raise
+        if event is not None:
+            if self.phase == "agent" and started.phase == "agent":
+                for tool in self._tools.resolve(event.input, at=started.ts_request):
+                    await self._record_event(tool)
+            await self._start_event(event)
+        self._pending[started.uuid] = started
+
     async def record(self, call: RelayCall) -> None:
-        """Append one call and its Inspect events, preserving the first sink failure."""
+        """Append one call and its Inspect events, preserving the first sink failure.
+
+        A call the end of the agent's turn completed as unanswered that is answered
+        after all is no longer counted as unanswered: once that end has written its
+        error (``_completing``), its event completes it again, superseding the error."""
+        if self._pending.pop(call.uuid, None) is None and (
+            call.uuid in self._ended_unanswered
+        ):
+            async with self._completing:
+                # The end of the turn, cancelled, may have put the call back uncounted.
+                self._pending.pop(call.uuid, None)
+                if call.uuid in self._ended_unanswered:
+                    self._ended_unanswered.discard(call.uuid)
+                    self._counts["unanswered_calls"] -= 1
+                await self._record_call(call)
+            return
+        await self._record_call(call)
+
+    async def _record_call(self, call: RelayCall) -> None:
         if self.config.record == "usage":
             await self._record_usage(call)
             return
@@ -549,6 +838,7 @@ class TrialRelay:
             # such a call whose request or response did not convert.
             answered = model_events.answered_body(call) is not None
             error_type = self._count_failure(event)
+            proposing = False
             if self.phase == "agent" and call.phase == "agent" and answered:
                 if error_type is not None:
                     # The selector never sees this call, so `end_agent_phase` refuses
@@ -557,21 +847,33 @@ class TrialRelay:
                         (index, call.method, error_type)
                     )
                 else:
-                    if self._answered_agent_events:
-                        for tool_event in model_events.tool_events_between(
-                            self._answered_agent_events[-1], event.input
-                        ):
-                            self.events.append(tool_event)
-                            await self.sink.record(tool_event)
                     self._selector.observe(event.input, event.output)
                     self._answered_agent_events.append(event)
                     self._answered_agent_calls += 1
-            self.events.append(event)
+                    proposing = True
+            self._keep(event)
             await self.sink.record(event)
+            if proposing:
+                for tool in self._tools.propose(event):
+                    await self.sink.started(tool)
         except Exception as error:
             if self.record_error is None:
                 self.record_error = error
             raise
+
+
+# Runs a bridged tool the agent called in its turn and records it: given the server's
+# name, the tool's name, the arguments and the call that runs the tool, it returns the
+# tool's result or raises its error.
+type ServeTool = Callable[
+    [
+        str,
+        str,
+        dict[str, pydantic.JsonValue],
+        Callable[[], Awaitable[inspect_ai.tool.ToolResult]],
+    ],
+    Awaitable[inspect_ai.tool.ToolResult],
+]
 
 
 def phase_guarded_tool(
@@ -580,14 +882,19 @@ def phase_guarded_tool(
     server: str,
     phase: Callable[[], RelayPhase],
     refused: Callable[[inspect_ai.event.ToolEvent], Awaitable[None]],
+    served: ServeTool,
 ) -> inspect_ai.tool.Tool:
-    """Serve a bridged task tool only during the agent's turn."""
+    """Serve a bridged task tool only during the agent's turn, through ``served``, which
+    runs and records it; outside the turn, pass the refusal's ``ToolEvent`` to
+    ``refused`` and raise a ``ToolError``."""
     inner = inspect_ai.tool.ToolDef(tool)
 
     async def guard(**arguments: pydantic.JsonValue) -> inspect_ai.tool.ToolResult:
         current = phase()
         if current == "agent":
-            return await tool(**arguments)
+            return await served(
+                server, inner.name, arguments, lambda: tool(**arguments)
+            )
         message = (
             f"{server}/{inner.name} is not served outside the agent's turn "
             f"(relay phase: {current})"
@@ -627,6 +934,49 @@ def phase_guarded_tool(
     ).as_tool()
 
 
+def _served_names(server: str, tool: str) -> frozenset[str]:
+    """Each name an agent proposes ``server``'s ``tool`` by: bare, as Codex's namespace
+    holds it, or under either prefix of ``bridged_tool_prefixes``."""
+    return frozenset(
+        {tool, *(prefix + tool for prefix in bridged_tool_prefixes(server))}
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ending:
+    """Why the relay completes what is still pending, as each kind's error says it."""
+
+    call: str
+    tool_call: str
+    tool: str
+
+
+_TURN_ENDED: Final = _Ending(
+    call="the agent's turn ended before the gateway answered",
+    tool_call="the agent's turn ended before the agent answered the tool call",
+    tool="the agent's turn ended before the tool returned",
+)
+_TRIAL_ENDED: Final = _Ending(
+    call=model_events.UNANSWERED_ERROR,
+    tool_call=model_events.UNANSWERED_TOOL_CALL,
+    tool="the trial ended before the tool returned",
+)
+
+
+def _unfinished(
+    running: inspect_ai.event.ToolEvent, *, at: datetime.datetime, reason: str
+) -> inspect_ai.event.ToolEvent:
+    """The errored completion, naming ``reason``, of a served tool still running."""
+    return running.model_copy(
+        update={
+            "pending": None,
+            "error": inspect_ai.tool.ToolCallError("unknown", reason),
+            "completed": at,
+            "working_time": (at - running.timestamp).total_seconds(),
+        }
+    )
+
+
 # usage.jsonl carries no free text from a request or a refusal (a refusal message can
 # echo the request's model field, which a caller may set to its key): only these codes.
 USAGE_REFUSAL_CODES = frozenset(
@@ -647,11 +997,12 @@ _CALL_ID_HEADER = "x-bet-eval-call-id"
 
 
 def _call_id(call: RelayCall) -> dict[str, str]:
-    """The host's own call id when the call carried one (a bounded token), else a fresh id."""
+    """The host's own call id when the call carried one (a bounded token), else the
+    call's uuid, which its model events carry too."""
     for key, value in call.headers.items():
         if key.lower() == _CALL_ID_HEADER and _token(value, limit=128) is not None:
             return {"call_id": value, "call_id_source": "header"}
-    return {"call_id": uuid4().hex, "call_id_source": "generated"}
+    return {"call_id": call.uuid, "call_id_source": "generated"}
 
 
 def _dialect(call: RelayCall) -> str | None:

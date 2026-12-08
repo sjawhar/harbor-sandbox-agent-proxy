@@ -63,19 +63,21 @@ default host, or name a subclass that overrides the host seam:
 call payloads and Inspect events for the outcome and the verifier's conversation. With `"usage"` it
 keeps neither: the outcome's `calls` and `events` stay empty, so outcome.json holds no
 request or response, and the verifier's conversation is refused. The event sink still
-receives each model event as it happens. Each model call the relay records, and each
+receives each event as it happens, pending and completed (see [Event sink](#event-sink)).
+Each model call the relay records, and each
 bridged tool call refused outside the agent's turn, appends one line of usage metadata
 to `sandbox-agent-proxy/usage.jsonl`:
 
 * A model call's line holds `call_id` and `call_id_source` (`header` when the call's
   `x-bet-eval-call-id` upstream header, which a host's route can set, is a token of at
-  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`), `dialect`,
+  most 128 letters, digits, `-`, `_`, `.` or `:`; else `generated`, and the id is the
+  call's uuid, which its model events carry), `dialect`,
   `trial`, `phase`, `ts_request`, `ts_response`, `model` (null unless a declaration
   names it), `status`, `refused`, the four token counts `input_tokens`,
   `output_tokens`, `cache_write_tokens` and `cache_read_tokens`, and `request_bytes`,
   `response_bytes` and `recorded_bytes`. A count the provider did not report as a
   non-negative integer is null, and so is every count of a call with no usable usage.
-* A refused tool call's line holds `call_id`, `call_id_source`, `trial`, `phase`,
+* A refused tool call's line holds `call_id` (its event's uuid), `call_id_source`, `trial`, `phase`,
   `kind` (`tool_refused`), `tool` (null unless a bridged server serves it) and
   `refused`.
 * `refused` is null or one of the closed codes `unauthenticated`,
@@ -125,8 +127,8 @@ these set, they change no record and no usage line.
   call's record keeps both names.
 * `protected_values()` returns values that must neither enter the sandbox nor appear
   in records. The default returns the configured default-route keys.
-* `open_event_sink(trial)` opens the destination for the trial's Inspect events. The
-  default writes the redacted JSON outcome at
+* `open_event_sink(trial)` opens the destination for the trial's Inspect events
+  ([Event sink](#event-sink)). The default writes the redacted JSON outcome at
   `sandbox-agent-proxy/outcome.json`; sink I/O failures propagate.
 * `bridged_tool_servers()` returns task-local MCP servers. The default reads
   `[metadata.sandbox_agent_proxy].bridged_mcp_servers` from the task's `task.toml`;
@@ -169,6 +171,75 @@ harbor run --config job.json --yes --plugin sandbox-agent-proxy
 
 The included e2e suite drives this command against Harbor's Docker environment and
 checks the recorded outcome.
+
+## Event sink
+
+An `EventSink` receives one trial's Inspect events as they happen, and its outcome once
+the trial ends. It has three async methods:
+
+* `started(event)` receives a pending event (`pending` true) when the work it stands for
+  begins.
+* `record(event)` receives each completed event. One that completes a pending event has
+  the same `uuid` and replaces it. A later `record` with the same `uuid` supersedes an
+  earlier completed one: the end of the agent's turn completes what it left running as
+  an error, and a call or tool that finishes after all completes it again, always after
+  that error. An event that had no pending one arrives here alone.
+* `close(outcome)` receives the trial's `RelayOutcome`, once. Every pending event has
+  been completed by then, and the outcome's `events` hold each event's last revision,
+  where its first one was.
+
+A sink must not call back into the relay from these methods: the relay writes the errors
+a turn or the trial ends with while holding a lock that its `record`, `close` and
+`end_agent_phase` wait for.
+
+A failure in `started` or `record` propagates to the relay, which keeps the first one as
+the outcome's `record_error`; in the agent's turn it fails the trial. Both record modes
+send every event to the sink; `usage` mode keeps none in the outcome. The default
+`JsonOutcomeSink` ignores pending events and writes the completed ones, redacted, in
+outcome.json.
+
+Each model call the relay forwards reaches `started` as a pending `ModelEvent` before the
+gateway sees it: the request's input, tools, tool choice and config, empty `choices` and
+no `call`. Its completed `ModelEvent` has the same `uuid`, which is also the call's
+`RelayCall.uuid`, and names the call's `retries` (`RelayCall.attempts` less one). A call
+refused before forwarding (a wrong key, an undeclared model, a cap) is never started: its
+errored event arrives alone, as does the errored event of a call whose request does not
+convert. A started call that gets no answer is completed as an errored event as soon as
+that is known, and counted in the outcome's `unanswered_calls`: its `error` says its
+handler raised or was cancelled, that the agent's turn ended with it in flight, or that
+the trial ended. An agent call the end of its turn completed that is answered after all
+is completed again by its answer, under the same uuid, and no longer counted.
+
+Each tool call an answered agent call proposes reaches `started` as a pending
+`ToolEvent` (the call's id, function and arguments) when that call is recorded, timed
+where it ended. The agent's next request that carries the call's result completes it,
+as that request starts, with the result, the tool message's error and the time the
+agent took (`working_time`). A bridged tool the agent calls in its turn is a pending
+`ToolEvent` while it runs, completed with its result, or an `unknown` error when it
+raises or a `cancelled` one when it is cancelled, and the time it ran; its relay
+metadata names the phase and the bridged server. When an answered call proposed
+that served call (under a name the tool is known by, with the same arguments), the
+served call completes the proposal's event, so the tool call is one event under the
+proposal's id. A bridged tool refused outside the agent's turn is one completed event
+with a `permission` error. A proposed call no request answers, and a tool still running,
+when the agent's turn ends are completed as errors then; a tool that returns later
+completes its event again with its result. The verifier's own tool calls are not
+tracked.
+
+Each command Harbor runs in the sandbox through `RelayEnvironment.exec`, and each file
+it moves with `upload_file` or `download_file`, is a pending `SandboxEvent` (`exec` with
+the command and its cwd, user and timeout, never its environment; `write_file` or
+`read_file` with the path, never the content), completed with the exit code and output,
+or with the error and, for a command, the exit code -1 when it raises or is cancelled.
+Every protected value and caller key is redacted from the command, the path and the
+whole of stderr and stdout, and only then is each kept to its first and last 2,000
+characters. The relay's own staging and proxy work is not recorded. In full mode the
+outcome's `events` also hold the trial's sandbox events, ordered by start.
+
+A host that builds the handlers itself with `relay_methods` passes `started` to receive
+a `RelayCallStarted` for each call before its request is sent, with the uuid its
+`RelayCall` later carries, and `abandoned` to receive a started call whose handler
+raised or was cancelled before its record, with that error.
 
 ## Development
 

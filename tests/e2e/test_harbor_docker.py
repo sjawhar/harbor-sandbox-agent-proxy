@@ -9,7 +9,7 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Self, override
+from typing import Any, Self, override
 
 import pytest
 from harbor.agents.installed.base import BaseInstalledAgent
@@ -389,6 +389,69 @@ def _job(task: Path, *, host: str, agent: str, model: str) -> dict[str, object]:
     }
 
 
+def _completed_events_and_served_tool(payload: Any, dialect: str) -> Any:
+    """Check that the outcome keeps completed events only, each call's event under the
+    call's uuid, and one event for the tool call the first answer proposed, which the
+    agent ran through the bridged server: completed under the proposal's id and timed by
+    the served call. Return that tool event."""
+    events = payload["events"]
+    # A completed event's ``pending`` is null; the refusal of a tool outside the agent's
+    # turn, completed when it is made, has always said false.
+    assert not any(event["pending"] for event in events)
+    assert [call["uuid"] for call in payload["calls"]] == [
+        event["uuid"] for event in events if event["event"] == "model"
+    ]
+    [served] = [
+        event
+        for event in events
+        if event["event"] == "tool"
+        and event["metadata"]["sandbox_agent_proxy"]["phase"] == "agent"
+    ]
+    assert served["id"] == ("tool_call" if dialect == "messages" else "call_id")
+    assert served["metadata"]["sandbox_agent_proxy"]["server"] == "e2e-tools"
+    assert served["error"] is None and served["working_time"] is not None
+    assert "during-agent" in json.dumps(served["result"])
+    return served
+
+
+def _check_sandbox_events(events: Any) -> None:
+    """The outcome holds Harbor's sandbox work as completed sandbox events: the agent's
+    own command among the execs, with its exit code, and no relay staging command."""
+    sandbox = [event for event in events if event["event"] == "sandbox"]
+    execs = [event for event in sandbox if event["action"] == "exec"]
+    assert all(event["completed"] is not None for event in sandbox)
+    assert all(isinstance(event["result"], int) for event in execs)
+    [agent_command] = [event for event in execs if "E2E_MCP_URL" in event["cmd"]]
+    assert agent_command["result"] == 0
+    assert not any(".sandbox-agent-proxy-tests" in event["cmd"] for event in execs)
+
+
+def _check_live_events(rows: Any, served: Any) -> None:
+    """The host's sink gets each model call pending before the gateway answers it, then
+    completed under the same uuid; the tool call the first answer proposed is pending
+    from then until the served call returns; each sandbox command is pending until it
+    ends."""
+    calls = [row for row in rows if row["event"] in ("model", "tool")]
+    assert [(row["event"], row["pending"]) for row in calls] == [
+        ("model", True),
+        ("model", None),
+        ("tool", True),
+        ("tool", None),
+        ("model", True),
+        ("model", None),
+        ("model", True),
+        ("model", None),
+        ("tool", False),  # the verifier's refused tool call, completed when made
+    ]
+    models = [row for row in calls if row["event"] == "model"]
+    assert [row["uuid"] for row in models[::2]] == [row["uuid"] for row in models[1::2]]
+    assert calls[2]["uuid"] == calls[3]["uuid"] == served["uuid"]
+    sandbox = [row for row in rows if row["event"] == "sandbox"]
+    started = [row["uuid"] for row in sandbox if row["pending"]]
+    ended = [row["uuid"] for row in sandbox if not row["pending"]]
+    assert started and sorted(started) == sorted(ended)
+
+
 @pytest.mark.e2e
 @pytest.mark.docker
 @pytest.mark.parametrize("host", ["default", "subclass"])
@@ -491,6 +554,7 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         "agent_calls": 2,
         "failed_calls": 0,
         "refused_calls": 0,
+        "unanswered_calls": 0,
         "unconverted_calls": 0,
         "verifier_calls": 1,
     }
@@ -509,17 +573,13 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         for event in payload["events"]
         if event["event"] == "model"
     ] == ["agent", "agent", "verifier"]
+    served = _completed_events_and_served_tool(payload, dialect)
+    _check_sandbox_events(payload["events"])
     assert HOST_KEY not in outcome.read_text(encoding="utf-8")
 
     if host == "subclass":
         [events] = (tmp_path / "jobs").glob("**/e2e-host/events.jsonl")
-        assert [event["event"] for event in _capture_rows(events)] == [
-            "model",
-            "tool",
-            "model",
-            "model",
-            "tool",
-        ]
+        _check_live_events(list(_capture_rows(events)), served)
         assert HOST_KEY not in events.read_text(encoding="utf-8")
 
     [sandbox_environment] = (tmp_path / "jobs").glob("**/agent/environment.json")

@@ -14,6 +14,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Generator,
     Mapping,
 )
@@ -43,6 +44,7 @@ from harbor_sandbox_agent_proxy.relay import (
     PROVIDER_ERROR_KEY,
     GenerateMethod,
     RelayCall,
+    RelayCallStarted,
     RelayPhase,
     relay_methods,
 )
@@ -61,8 +63,12 @@ from tests.test_relay import _OpensThenFails
 
 class _Sink(EventSink):
     def __init__(self) -> None:
+        self.pending: list[inspect_ai.event.Event] = []
         self.events: list[inspect_ai.event.Event] = []
         self.outcome: RelayOutcome | None = None
+
+    async def started(self, event: inspect_ai.event.Event) -> None:
+        self.pending.append(event)
 
     async def record(self, event: inspect_ai.event.Event) -> None:
         self.events.append(event)
@@ -500,6 +506,689 @@ async def test_record_failure_keeps_only_the_first_failure(
         await relay_instance.record(_call())
 
     assert (await relay_instance.close()).record_error == "ValueError('first')"
+
+
+@contextlib.asynccontextmanager
+async def _served(
+    monkeypatch: pytest.MonkeyPatch,
+    relay_instance: TrialRelay,
+    upstream: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+) -> AsyncGenerator[dict[str, GenerateMethod]]:
+    """Open ``relay_instance``'s agent phase through its own proxy wiring, with the
+    sandbox's model proxy replaced by the handler table the relay gives it and the gateway
+    by ``upstream``; yield that table."""
+    handlers: dict[str, GenerateMethod] = {}
+    client_factory = httpx.AsyncClient
+
+    def client(*, timeout: httpx.Timeout) -> httpx.AsyncClient:
+        return client_factory(transport=httpx.MockTransport(upstream), timeout=timeout)
+
+    @contextlib.asynccontextmanager
+    async def proxy(
+        sandbox: object, *, methods: dict[str, GenerateMethod], **kwargs: object
+    ) -> AsyncGenerator[object]:
+        del sandbox, kwargs
+        handlers.update(methods)
+        yield types.SimpleNamespace(port=13131)
+
+    monkeypatch.setattr(trial_relay.httpx, "AsyncClient", client)
+    monkeypatch.setattr(trial_relay, "sandbox_model_proxy", proxy)
+    monkeypatch.setattr(trial_relay, "_wait_for_proxy", AsyncMock())
+    relay_instance.environment = MagicMock(spec=BaseEnvironment)
+    relay_instance.bridged_servers = ()
+    await relay_instance.open_agent_phase()
+    yield handlers
+
+
+async def test_a_forwarded_call_reaches_the_sink_pending_then_completed_under_one_uuid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the relay's own proxy wiring: the sink gets the call's pending event before
+    the gateway answers, then its completed event under the same uuid; the outcome keeps
+    only the completed one."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    pending_when_sent: list[int] = []
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        pending_when_sent.append(len(sink.pending))
+        return httpx.Response(200, json=_anthropic_answer("Done."))
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        reply = await handlers["generate_anthropic"](
+            _anthropic_request(_TASK), {"x-api-key": relay_instance.agent_key}
+        )
+    outcome = await relay_instance.close()
+
+    assert reply == _anthropic_answer("Done.")
+    assert pending_when_sent == [1]
+    [pending] = sink.pending
+    [completed] = sink.events
+    [call] = outcome.calls
+    assert isinstance(pending, inspect_ai.event.ModelEvent)
+    assert isinstance(completed, inspect_ai.event.ModelEvent)
+    assert pending.pending is True and completed.pending is None
+    assert pending.uuid == completed.uuid == call.uuid
+    assert [message.text for message in pending.input] == ["Solve the task."]
+    assert pending.output.choices == [] and completed.output.completion == "Done."
+    assert outcome.events == [completed]
+    assert outcome.counts["unanswered_calls"] == 0
+
+
+async def test_a_call_whose_handler_is_cancelled_is_completed_as_unanswered_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The proxy cancels the handler of a call the gateway has not answered (as it does
+    when it stops); the call records nothing, and its pending event is completed as an
+    error then, before the relay closes, counted and kept in the outcome's events."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    sent = asyncio.Event()
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the gateway never answers")
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        handler = asyncio.create_task(
+            handlers["generate_anthropic"](
+                _anthropic_request(_TASK), {"x-api-key": relay_instance.agent_key}
+            )
+        )
+        await asyncio.wait_for(sent.wait(), timeout=30)
+        handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+        completed_before_close = list(sink.events)
+    outcome = await relay_instance.close()
+
+    [pending] = sink.pending
+    [completed] = completed_before_close
+    assert sink.events == [completed]
+    assert isinstance(pending, inspect_ai.event.ModelEvent)
+    assert isinstance(completed, inspect_ai.event.ModelEvent)
+    assert completed.uuid == pending.uuid
+    assert completed.pending is None and completed.completed is not None
+    assert completed.error == "the call was cancelled before the gateway answered"
+    assert [message.text for message in completed.input] == ["Solve the task."]
+    assert outcome.calls == []
+    assert outcome.events == [completed]
+    assert outcome.counts["unanswered_calls"] == 1
+    assert outcome.counts["failed_calls"] == 0
+    assert outcome.record_error is None
+
+
+async def test_a_call_whose_handler_raises_is_completed_as_unanswered_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error that is not the gateway's (here, one the transport does not map) raises
+    out of the handler; the call's pending event is completed naming it first."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("the runner lost its gateway client")
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        with pytest.raises(RuntimeError, match="lost its gateway client"):
+            await handlers["generate_anthropic"](
+                _anthropic_request(_TASK), {"x-api-key": relay_instance.agent_key}
+            )
+        completed_before_close = list(sink.events)
+    outcome = await relay_instance.close()
+
+    [pending] = sink.pending
+    [completed] = completed_before_close
+    assert isinstance(completed, inspect_ai.event.ModelEvent)
+    assert completed.uuid == pending.uuid
+    assert completed.error == (
+        "the relay failed before the gateway answered: "
+        + "RuntimeError: the runner lost its gateway client"
+    )
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+async def test_the_end_of_the_agents_turn_completes_what_it_left_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent's turn ends with a tool call it never answered and a call the gateway
+    has not answered: both are completed then, timed to the turn's end, not to the
+    trial's. When that call is answered later, its answer completes it again under the
+    same uuid, replacing the error, and it is no longer counted as unanswered."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    release = asyncio.Event()
+    answers = iter(
+        [(_proposing_answer("toolu_1"), False), (_anthropic_answer("Late."), True)]
+    )
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        answer, held = next(answers)
+        if held:
+            await release.wait()
+        return httpx.Response(200, json=answer)
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        generate = handlers["generate_anthropic"]
+        key = {"x-api-key": relay_instance.agent_key}
+        _ = await generate(_anthropic_request(_TASK), key)
+        late = asyncio.create_task(generate(_anthropic_request(_TASK), key))
+        while len(sink.pending) < 3:
+            await asyncio.sleep(0)
+        await relay_instance.end_agent_phase()
+        ended = datetime.datetime.now(datetime.UTC)
+        at_turn_end = list(sink.events)
+        release.set()
+        _ = await late
+    outcome = await relay_instance.close()
+
+    first_call, unanswered_tool, unanswered_call = at_turn_end
+    assert isinstance(unanswered_tool, inspect_ai.event.ToolEvent)
+    assert isinstance(unanswered_call, inspect_ai.event.ModelEvent)
+    assert unanswered_tool.error is not None
+    assert unanswered_tool.error.message == (
+        "the agent's turn ended before the agent answered the tool call"
+    )
+    assert unanswered_tool.completed is not None
+    assert unanswered_tool.completed <= ended
+    assert unanswered_call.error == (
+        "the agent's turn ended before the gateway answered"
+    )
+    answered = sink.events[-1]
+    assert isinstance(answered, inspect_ai.event.ModelEvent)
+    assert answered.uuid == unanswered_call.uuid and answered.error is None
+    assert answered.output.completion == "Late."
+    assert first_call.event == "model"
+    assert outcome.counts["unanswered_calls"] == 0
+    assert outcome.counts["agent_calls"] == 2
+
+
+class _CompletionFailsSink(_Sink):
+    async def record(self, event: inspect_ai.event.Event) -> None:
+        raise OSError(f"cannot write a completed {event.event} event")
+
+
+async def test_a_sink_that_fails_at_close_keeps_the_failure_and_returns_the_outcome() -> (
+    None
+):
+    relay_instance = _relay()
+    relay_instance.sink = _CompletionFailsSink()
+    await relay_instance.started(_started())
+
+    outcome = await relay_instance.close()
+
+    assert outcome.record_error == "OSError('cannot write a completed model event')"
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+def _started(
+    *, uuid: str = "call-uuid-1", phase: RelayPhase = "agent"
+) -> RelayCallStarted:
+    return RelayCallStarted(
+        uuid=uuid,
+        phase=phase,
+        ts_request=datetime.datetime.now(datetime.UTC),
+        method="generate_anthropic",
+        provider="anthropic",
+        dialect=RequestDialect.MESSAGES,
+        model="claude-test",
+        request=_anthropic_request(_TASK),
+        headers={},
+    )
+
+
+def _answered(uuid: str) -> RelayCall:
+    return _call().model_copy(update={"uuid": uuid})
+
+
+class _GatedErrorSink(_Sink):
+    """A sink whose writes of a completed event with an error wait for ``gate``, as a
+    slow write does, while its other writes go straight through."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def record(self, event: inspect_ai.event.Event) -> None:
+        if getattr(event, "error", None) is not None:
+            await self.gate.wait()
+        await super().record(event)
+
+
+def _revisions(events: list[inspect_ai.event.Event], uuid: str) -> list[object]:
+    return [getattr(event, "error") for event in events if event.uuid == uuid]
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def test_a_call_answered_while_the_turn_end_writes_its_errors_is_not_lost() -> (
+    None
+):
+    """Two agent calls are in flight when the turn ends. While the turn end is still
+    writing the first one's error, both are answered: the end of the turn does not fail;
+    the first one's answer is written after its error and supersedes it, and the second,
+    not taken yet, is recorded as answered and never errored."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.started(_started(uuid="B"))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on A's error write
+    answering = [
+        asyncio.create_task(relay_instance.record(_answered(uuid)))
+        for uuid in ("A", "B")
+    ]
+    await _settle()
+    sink.gate.set()
+    await ending
+    await asyncio.gather(*answering)
+    outcome = await relay_instance.close()
+
+    turn_ended = "the agent's turn ended before the gateway answered"
+    assert _revisions(sink.events, "A") == [turn_ended, None]
+    assert _revisions(sink.events, "B") == [None]
+    assert outcome.counts["unanswered_calls"] == 0
+    assert sorted(call.uuid for call in outcome.calls) == ["A", "B"]
+    assert [getattr(event, "error") for event in outcome.events] == [None, None]
+
+
+async def test_a_call_answered_after_the_turn_end_replaces_its_error_in_the_outcome() -> (
+    None
+):
+    """A call the turn end completed and its answer then completed again is one event in
+    the outcome: the answer, where the error was."""
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.end_agent_phase()
+    await relay_instance.record(_answered("A"))
+    outcome = await relay_instance.close()
+
+    [event] = outcome.events
+    assert isinstance(event, inspect_ai.event.ModelEvent)
+    assert event.uuid == "A" and event.error is None
+    assert len(sink.events) == 2  # the live sink got both revisions
+    assert outcome.counts["unanswered_calls"] == 0
+
+
+async def test_a_call_the_turn_end_completed_is_not_completed_again_when_abandoned() -> (
+    None
+):
+    """The proxy cancels at close a call the end of the turn already completed; it is not
+    counted twice and gets no second error."""
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.end_agent_phase()
+
+    await relay_instance.abandoned(_started(uuid="A"), asyncio.CancelledError())
+    outcome = await relay_instance.close()
+
+    assert _revisions(sink.events, "A") == [
+        "the agent's turn ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+async def test_a_turn_end_cancelled_mid_write_leaves_everything_for_close_to_complete() -> (
+    None
+):
+    """The end of the agent's turn is cancelled while it writes its first error (a
+    proposed tool call's). The call it was writing and every one it had not reached are
+    still completed, by close: no started call or proposed tool call stays pending."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="P"))
+    await relay_instance.record(
+        _answered("P").model_copy(update={"response": _proposing_answer("toolu_1")})
+    )
+    for uuid in ("A", "B", "C"):
+        await relay_instance.started(_started(uuid=uuid))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on the proposal's error write
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    sink.gate.set()
+    outcome = await relay_instance.close()
+
+    completed = {event.uuid for event in sink.events if event.pending is None}
+    assert {event.uuid for event in sink.pending} <= completed
+    [proposal] = [e for e in sink.pending if isinstance(e, inspect_ai.event.ToolEvent)]
+    assert _revisions(sink.events, str(proposal.uuid))[-1] is not None
+    for uuid in ("A", "B", "C"):
+        assert _revisions(sink.events, uuid) == [
+            "the trial ended before the gateway answered"
+        ]
+    assert outcome.counts["unanswered_calls"] == 3
+
+
+async def test_an_unrelated_call_is_recorded_while_the_turn_end_writes_its_errors() -> (
+    None
+):
+    """Only a late completion waits for the turn end's writes: a call it did not take
+    is recorded at once while it is still writing."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.started(_started(uuid="V", phase="verifier"))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now holds the lock, waiting on A's error write
+    await asyncio.wait_for(
+        relay_instance.record(_answered("V").model_copy(update={"phase": "verifier"})),
+        timeout=5,
+    )
+    recorded_while_writing = [event.uuid for event in sink.events]
+    sink.gate.set()
+    await ending
+    _ = await relay_instance.close()
+
+    assert recorded_while_writing == ["V"]
+
+
+async def test_a_turn_end_cancelled_while_it_writes_a_calls_error_leaves_it_for_close() -> (
+    None
+):
+    """The end of the turn is cancelled while it writes the first call's error; close
+    completes that call and the two it had not reached, each counted once."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    for uuid in ("A", "B", "C"):
+        await relay_instance.started(_started(uuid=uuid))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on A's error write
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    sink.gate.set()
+    outcome = await relay_instance.close()
+
+    for uuid in ("A", "B", "C"):
+        assert _revisions(sink.events, uuid) == [
+            "the trial ended before the gateway answered"
+        ]
+    assert outcome.counts["unanswered_calls"] == 3
+    assert [event.uuid for event in outcome.events] == ["A", "B", "C"]
+
+
+async def test_a_late_answer_waiting_on_a_cancelled_turn_end_is_the_calls_last_revision() -> (
+    None
+):
+    """The end of the turn is cancelled while it writes A's error and A's answer waits
+    for it: the turn end puts A back, the answer takes it again, and close neither
+    errors A nor counts it; only B, never reached, is completed by close."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    await relay_instance.started(_started(uuid="A"))
+    await relay_instance.started(_started(uuid="B"))
+
+    ending = asyncio.create_task(relay_instance.end_agent_phase())
+    await _settle()  # the turn end now waits on A's error write
+    answering = asyncio.create_task(relay_instance.record(_answered("A")))
+    await _settle()  # A's answer now waits for the turn end's lock
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    await answering
+    sink.gate.set()
+    outcome = await relay_instance.close()
+
+    assert _revisions(sink.events, "A") == [None]
+    assert _revisions(sink.events, "B") == [
+        "the trial ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
+    assert [getattr(event, "error") for event in outcome.events] == [
+        None,
+        "the trial ended before the gateway answered",
+    ]
+
+
+async def test_a_cancelled_close_still_finishes_writing_what_it_completes() -> None:
+    """``close`` is cancelled while it writes the first call's error; the cancellation
+    reaches its caller at once, and every call it completes is still written."""
+    sink = _GatedErrorSink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    for uuid in ("A", "B"):
+        await relay_instance.started(_started(uuid=uuid))
+
+    closing = asyncio.create_task(relay_instance.close())
+    await _settle()  # close now waits on A's error write
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    sink.gate.set()
+    await _settle()
+
+    for uuid in ("A", "B"):
+        assert _revisions(sink.events, uuid) == [
+            "the trial ended before the gateway answered"
+        ]
+
+
+async def test_the_end_of_the_agents_turn_leaves_the_verifiers_calls_in_flight() -> (
+    None
+):
+    relay_instance = _relay()
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    await relay_instance.started(_started(uuid="V", phase="verifier"))
+
+    await relay_instance.end_agent_phase()
+    at_turn_end = list(sink.events)
+    outcome = await relay_instance.close()
+
+    assert at_turn_end == []
+    assert _revisions(sink.events, "V") == [
+        "the trial ended before the gateway answered"
+    ]
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+async def test_usage_mode_passes_pending_and_unanswered_events_to_the_sink_only(
+    tmp_path: Path,
+) -> None:
+    """Usage mode keeps no event, but its sink still gets each call pending, and the
+    completion of one the gateway never answered; the count is kept either way."""
+    relay_instance = _usage_relay(tmp_path)
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+
+    await relay_instance.started(_started(uuid="answered"))
+    await relay_instance.record(_call().model_copy(update={"uuid": "answered"}))
+    await relay_instance.started(_started(uuid="unanswered"))
+    outcome = await relay_instance.close()
+
+    assert [event.uuid for event in sink.pending] == ["answered", "unanswered"]
+    assert [event.uuid for event in sink.events] == ["answered", "unanswered"]
+    unanswered = sink.events[1]
+    assert isinstance(unanswered, inspect_ai.event.ModelEvent)
+    assert unanswered.error == "the trial ended before the gateway answered"
+    assert outcome.events == [] and relay_instance.events == []
+    assert outcome.counts["unanswered_calls"] == 1
+
+
+class _PendingFailsSink(_Sink):
+    async def started(self, event: inspect_ai.event.Event) -> None:
+        raise OSError(f"cannot write a pending {event.event} event")
+
+
+async def test_a_sink_that_fails_a_pending_event_is_re_raised_and_preserved() -> None:
+    """A sink that cannot take a pending event is a broken runner, as one that cannot
+    take a completed event is: the error propagates and the outcome keeps the first. The
+    forwarder sends nothing after the failure, so the call is not held as unanswered."""
+    relay_instance = _relay()
+    relay_instance.sink = _PendingFailsSink()
+
+    with pytest.raises(OSError, match="cannot write a pending model event"):
+        await relay_instance.started(_started())
+
+    outcome = await relay_instance.close()
+    assert outcome.record_error == "OSError('cannot write a pending model event')"
+    assert outcome.counts["unanswered_calls"] == 0
+
+
+_TOOL_USE: dict[str, pydantic.JsonValue] = {
+    "type": "tool_use",
+    "id": "toolu_1",
+    "name": "bash",
+    "input": {"cmd": "ls"},
+}
+
+
+def _proposing_answer(tool_use_id: str) -> dict[str, pydantic.JsonValue]:
+    return {
+        **_anthropic_answer(""),
+        "content": [{**_TOOL_USE, "id": tool_use_id}],
+        "stop_reason": "tool_use",
+    }
+
+
+def _answering_request() -> dict[str, pydantic.JsonValue]:
+    """The agent's next request: the task, the proposal and the tool's result."""
+    return _anthropic_request(
+        _TASK,
+        {"role": "assistant", "content": [_TOOL_USE]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a\nb"}
+            ],
+        },
+    )
+
+
+def _kinds(events: list[inspect_ai.event.Event]) -> list[tuple[str, str | None]]:
+    return [(event.event, event.uuid) for event in events]
+
+
+async def test_a_proposed_tool_call_is_pending_until_the_next_request_carries_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the relay's own proxy wiring: a tool call an answered agent call proposed
+    reaches the sink pending once that call is recorded; the next request that carries
+    its result completes it when it starts, under the same uuid, with the result and the
+    time the agent took; a tool call the last answer proposed is errored at close."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+    answers = iter([_proposing_answer("toolu_1"), _proposing_answer("toolu_2")])
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        generate = handlers["generate_anthropic"]
+        key = {"x-api-key": relay_instance.agent_key}
+        _ = await generate(_anthropic_request(_TASK), key)
+        _ = await generate(_answering_request(), key)
+    outcome = await relay_instance.close()
+
+    first_model, proposed, second_model, last = sink.pending
+    assert isinstance(proposed, inspect_ai.event.ToolEvent)
+    assert isinstance(last, inspect_ai.event.ToolEvent)
+    assert (first_model.event, second_model.event) == ("model", "model")
+    assert (proposed.id, proposed.function, proposed.arguments) == (
+        "toolu_1",
+        "bash",
+        {"cmd": "ls"},
+    )
+    assert proposed.pending is True and last.id == "toolu_2"
+    first_call, second_call = outcome.calls
+    assert proposed.timestamp == first_call.ts_response
+    assert _kinds(sink.events) == [
+        ("model", first_call.uuid),
+        ("tool", proposed.uuid),
+        ("model", second_call.uuid),
+        ("tool", last.uuid),
+    ]
+    done, errored = sink.events[1], sink.events[3]
+    assert isinstance(done, inspect_ai.event.ToolEvent)
+    assert isinstance(errored, inspect_ai.event.ToolEvent)
+    assert done.pending is None and done.result == "a\nb" and done.error is None
+    assert done.completed == second_call.ts_request
+    assert done.working_time == (
+        (second_call.ts_request - first_call.ts_response).total_seconds()
+    )
+    assert errored.pending is None and errored.error is not None
+    assert errored.error.message == (
+        "the trial ended before the agent answered the tool call"
+    )
+    assert outcome.events == sink.events
+
+
+async def test_the_verifiers_proposed_tool_calls_are_not_tool_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A judge's tool calls are the judge's, not the agent's: only the agent's turn
+    tracks them."""
+    sink = _Sink()
+    relay_instance = _relay()
+    relay_instance.sink = sink
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_proposing_answer("toolu_1"))
+
+    async with _served(monkeypatch, relay_instance, upstream) as handlers:
+        await relay_instance.end_agent_phase()
+        _ = await handlers["generate_anthropic"](
+            _anthropic_request(_TASK), {"x-api-key": relay_instance.verifier_key}
+        )
+    outcome = await relay_instance.close()
+
+    assert [event.event for event in sink.pending] == ["model"]
+    assert [event.event for event in outcome.events] == ["model"]
+
+
+async def test_usage_mode_passes_the_tool_lifecycle_to_the_sink_only(
+    tmp_path: Path,
+) -> None:
+    relay_instance = _usage_relay(tmp_path)
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    answers = iter([_proposing_answer("toolu_1"), _anthropic_answer("Done.")])
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay_instance.current_policy,
+            relay_instance.route,
+            record=relay_instance.record,
+            started=relay_instance.started,
+            client=client,
+        )["generate_anthropic"]
+        key = {"x-api-key": relay_instance.agent_key}
+        _ = await generate(_anthropic_request(_TASK), key)
+        _ = await generate(_answering_request(), key)
+    outcome = await relay_instance.close()
+
+    [proposed] = [e for e in sink.pending if isinstance(e, inspect_ai.event.ToolEvent)]
+    [done] = [e for e in sink.events if isinstance(e, inspect_ai.event.ToolEvent)]
+    assert done.uuid == proposed.uuid and done.result == "a\nb"
+    assert outcome.events == [] and relay_instance.events == []
 
 
 def _model_event(
@@ -967,6 +1656,7 @@ async def test_an_answered_agent_call_that_does_not_convert_refuses_the_verifier
         "failed_calls": 0,
         "refused_calls": 0,
         "unconverted_calls": 2,
+        "unanswered_calls": 0,
     }
 
 
@@ -1066,6 +1756,7 @@ async def test_an_agent_call_the_agent_got_no_answer_for_leaves_the_conversation
         "failed_calls": 1,
         "refused_calls": 0,
         "unconverted_calls": 0,
+        "unanswered_calls": 0,
     }
 
 
@@ -1115,6 +1806,7 @@ async def test_an_answered_call_whose_response_does_not_convert_is_unconverted_i
         "failed_calls": 0,
         "refused_calls": 0,
         "unconverted_calls": 2,
+        "unanswered_calls": 0,
     }
 
 
@@ -1207,6 +1899,7 @@ async def test_a_responses_call_ending_with_a_configuration_update_item_is_answe
         "failed_calls": 0,
         "refused_calls": 0,
         "unconverted_calls": 0,
+        "unanswered_calls": 0,
     }
     [event] = outcome.events
     assert isinstance(event, inspect_ai.event.ModelEvent)
@@ -1276,6 +1969,7 @@ async def test_an_answered_responses_call_whose_input_holds_an_item_reference_re
         "failed_calls": 0,
         "refused_calls": 0,
         "unconverted_calls": 1,
+        "unanswered_calls": 0,
     }
     assert outcome.answered_agent_calls == 1
     converted, unconverted = [
@@ -1537,6 +2231,7 @@ async def test_usage_mode_keeps_no_refused_tool_call_arguments(tmp_path: Path) -
         server="task-tools",
         phase=lambda: "verifier",
         refused=relay_instance._record_refused_tool_call,
+        served=relay_instance._serve_tool,
     )
     for _ in range(3):
         with pytest.raises(inspect_ai.tool.ToolError):
@@ -1551,6 +2246,7 @@ async def test_usage_mode_keeps_no_refused_tool_call_arguments(tmp_path: Path) -
     assert [line["refused"] for line in lines] == ["tool_outside_agent_phase"] * 3
     assert all(set(line) == _TOOL_ROW_KEYS for line in lines)
     assert lines[0]["call_id_source"] == "generated"
+    assert [line["call_id"] for line in lines] == [event.uuid for event in sink.events]
     assert lines[0]["refused"] in trial_relay.USAGE_REFUSAL_CODES
 
 
@@ -1622,10 +2318,15 @@ async def test_usage_mode_uses_the_hosts_call_id_and_a_closed_dialect(
     await relay_instance.record(
         _call().model_copy(update={"headers": {"x-bet-eval-call-id": "host-42"}})
     )
-    await relay_instance.record(_call())
+    call = _call()
+    await relay_instance.record(call)
     first, second = _usage_lines(tmp_path)
     assert (first["call_id"], first["call_id_source"]) == ("host-42", "header")
-    assert second["call_id_source"] == "generated"
+    # A generated id is the call's uuid, so the line joins the call's model event.
+    assert (second["call_id"], second["call_id_source"]) == (call.uuid, "generated")
+    sink = relay_instance.sink
+    assert isinstance(sink, _Sink)
+    assert sink.events[-1].uuid == call.uuid
     assert first["dialect"] in trial_relay.USAGE_DIALECTS
 
 
@@ -3227,12 +3928,21 @@ _RECORD_USAGE_LINES = (
 )
 
 
+# What a call's record holds beyond its record-usage-branch bytes: the attempts it made,
+# while more than one, and its uuid (36 characters).
+def _added_record_bytes(attempts: int) -> int:
+    added = f',"uuid":"{"0" * 36}"'
+    return len(added if attempts == 1 else f',"attempts":{attempts}{added}')
+
+
 @pytest.mark.usefixtures("frozen_relay_clock")
 async def test_the_new_fields_at_their_defaults_keep_record_usages_line_and_retries(
     tmp_path: Path,
 ) -> None:
     """A config that sets none of the new fields retries and answers each call as the
-    record-usage branch (28c74cff) did, and writes the same usage.jsonl, byte for byte."""
+    record-usage branch (28c74cff) did, and writes the same usage.jsonl, byte for byte,
+    but for each line's ``recorded_bytes``, which counts exactly the two keys a record
+    gains: the attempts (3, 4 and 4 here) and the uuid."""
     answered, refused, unreached = await _ordinary_calls(tmp_path)
 
     assert answered == _message()
@@ -3251,8 +3961,17 @@ async def test_the_new_fields_at_their_defaults_keep_record_usages_line_and_retr
             "body": {"error": {"message": transport_error}},
         }
     }
+    branch_lines = [json.loads(line) for line in _RECORD_USAGE_LINES.splitlines()]
+    expected = "".join(
+        json.dumps(
+            {**line, "recorded_bytes": line["recorded_bytes"] + _added_record_bytes(n)},
+            sort_keys=True,
+        )
+        + "\n"
+        for line, n in zip(branch_lines, (3, 4, 4), strict=True)
+    )
     usage = tmp_path / "sandbox-agent-proxy" / "usage.jsonl"
-    assert usage.read_text() == _RECORD_USAGE_LINES
+    assert usage.read_text() == expected
 
 
 _RECORD_USAGE_RECORDS = Path(__file__).parent / "fixtures" / "record_usage"
@@ -3359,6 +4078,11 @@ async def _recorded_calls(directory: Path) -> tuple[str, str]:
     return records, json.dumps(written, sort_keys=True) + "\n"
 
 
+# The keys a record gains after the record-usage branch, at its end: the attempts, while
+# more than one, and the uuid.
+_ADDED_RECORD_KEYS = re.compile(r'(?:,"attempts":(\d+))?,"uuid":"([0-9a-f-]{36})"\}$')
+
+
 @pytest.mark.usefixtures("frozen_relay_clock")
 async def test_the_new_fields_at_their_defaults_keep_record_usages_records(
     tmp_path: Path,
@@ -3366,18 +4090,38 @@ async def test_the_new_fields_at_their_defaults_keep_record_usages_records(
     """A config that sets none of the new fields records each call, and writes full
     mode's outcome.json, as the record-usage branch (28c74cff) did: every byte of every
     record, for unstreamed and streamed Messages calls, a stream the gateway cut, a call
-    that never connected and a Chat Completions call. The outcome.json has two keys more,
-    added after that branch, and only those: ``terminal_receipts`` for the recorded-byte
-    cap's receipts (none here), and the ``unconverted_calls`` count (0 here).
+    that never connected and a Chat Completions call, but for two keys at its end: the
+    attempts the call made, left out while 1, and its uuid. The outcome.json has three
+    keys more, added after that branch, and only those: ``terminal_receipts`` for the
+    recorded-byte cap's receipts (none here), and the ``unconverted_calls`` and
+    ``unanswered_calls`` counts (0 here); its calls gain the same two keys.
     ``fixtures/record_usage/generate.py`` made the fixtures once on 28c74cff's code; its
     docstring says how."""
     records, written = await _recorded_calls(tmp_path)
     branch_outcome = json.loads((_RECORD_USAGE_RECORDS / "outcome.json").read_text())
     branch_outcome["terminal_receipts"] = []
     branch_outcome["counts"]["unconverted_calls"] = 0
+    branch_outcome["counts"]["unanswered_calls"] = 0
 
-    assert records == (_RECORD_USAGE_RECORDS / "records.jsonl").read_text()
-    assert written == json.dumps(branch_outcome, sort_keys=True) + "\n"
+    branch_records: list[str] = []
+    added: list[tuple[int, str]] = []
+    for line in records.splitlines():
+        match = _ADDED_RECORD_KEYS.search(line)
+        assert match is not None, line
+        branch_records.append(line[: match.start()] + "}\n")
+        added.append((int(match[1] or 1), match[2]))
+    assert (
+        "".join(branch_records) == (_RECORD_USAGE_RECORDS / "records.jsonl").read_text()
+    )
+    assert [attempts for attempts, _ in added] == [3, 1, 4, 1, 4]
+    assert len({uuid for _, uuid in added}) == 5
+    outcome = json.loads(written)
+    assert [
+        (call.pop("attempts", 1), call.pop("uuid")) for call in outcome["calls"]
+    ] == added
+    assert json.dumps(outcome, sort_keys=True) == json.dumps(
+        branch_outcome, sort_keys=True
+    )
 
 
 @pytest.mark.usefixtures("frozen_relay_clock")
@@ -3398,12 +4142,14 @@ async def test_usage_detail_adds_its_keys_to_record_usages_lines(
     ] == [
         {
             **default_lines[0],
-            "recorded_bytes": 577 + len(',"response_id":"msg_1"'),
+            "recorded_bytes": default_lines[0]["recorded_bytes"]
+            + len(',"response_id":"msg_1"'),
         },
         default_lines[1],
         {
             **default_lines[2],
-            "recorded_bytes": 488 + len(',"transport_failure":"connect_failure"'),
+            "recorded_bytes": default_lines[2]["recorded_bytes"]
+            + len(',"transport_failure":"connect_failure"'),
         },
     ]
     detail = {
@@ -3539,6 +4285,7 @@ async def test_usage_mode_counts_an_answered_call_that_does_not_convert_as_full_
             "failed_calls": 0,
             "refused_calls": 0,
             "unconverted_calls": 1,
+            "unanswered_calls": 0,
         }
         assert outcome.answered_agent_calls == 1
     full_types, usage_types = [

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import pathlib
 import shlex
 import tempfile
 import uuid
+from collections.abc import Generator
 from typing import TYPE_CHECKING, Final, Literal, Protocol, overload, override
 
 import inspect_ai.util
@@ -60,6 +63,60 @@ class HarborEnvironment(Protocol):
     ) -> None: ...
 
 
+# True while the relay itself drives the sandbox (its proxy, its service polling, the
+# file transfers behind them), so a recording environment leaves that work unrecorded.
+_RELAY_WORK: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "sandbox_agent_proxy_relay_work", default=False
+)
+
+
+def is_relay_work() -> bool:
+    """Whether the sandbox operation now running is the relay's own, not the trial's."""
+    return _RELAY_WORK.get()
+
+
+@contextlib.contextmanager
+def relay_work() -> Generator[None]:
+    """Mark the sandbox operations inside the block as the relay's own work."""
+    token = _RELAY_WORK.set(True)
+    try:
+        yield
+    finally:
+        _RELAY_WORK.reset(token)
+
+
+class _RelayWork:
+    """``environment`` with each of its operations marked as the relay's own work."""
+
+    def __init__(self, environment: HarborEnvironment) -> None:
+        self._environment: HarborEnvironment = environment
+
+    async def exec(
+        self,
+        command: str,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
+        user: str | int | None = None,
+    ) -> HarborExecResult:
+        with relay_work():
+            return await self._environment.exec(
+                command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+            )
+
+    async def upload_file(
+        self, source_path: pathlib.Path | str, target_path: str
+    ) -> None:
+        with relay_work():
+            await self._environment.upload_file(source_path, target_path)
+
+    async def download_file(
+        self, source_path: str, target_path: pathlib.Path | str
+    ) -> None:
+        with relay_work():
+            await self._environment.download_file(source_path, target_path)
+
+
 def _is_not_found(error: Exception) -> bool:
     """Recognize a provider-specific missing-file error without its optional SDK."""
     return "NotFound" in type(error).__name__
@@ -76,7 +133,7 @@ class HarborSandboxEnvironment(inspect_ai.util.SandboxEnvironment):
         polling_interval: float | None = None,
     ) -> None:
         super().__init__()
-        self._environment: HarborEnvironment = environment
+        self._environment: HarborEnvironment = _RelayWork(environment)
         self._default_user: str | None = default_user
         self._polling_interval: float | None = polling_interval
 

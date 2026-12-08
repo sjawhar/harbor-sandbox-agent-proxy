@@ -23,19 +23,26 @@ _UPSTREAM_CAPTURE_ENV = "SANDBOX_AGENT_PROXY_E2E_UPSTREAM_CAPTURE"
 
 @dataclasses.dataclass
 class _E2EEventSink:
-    """Write live host events and the package outcome for one trial."""
+    """Write live host events, pending and completed, and the package outcome for one
+    trial."""
 
     trial: TrialIdentity
     outcome_sink: JsonOutcomeSink
 
+    async def started(self, event: inspect_ai.event.Event) -> None:
+        self._write(event)
+
     async def record(self, event: inspect_ai.event.Event) -> None:
+        self._write(event)
+
+    async def close(self, outcome: RelayOutcome) -> None:
+        await self.outcome_sink.close(outcome)
+
+    def _write(self, event: inspect_ai.event.Event) -> None:
         destination = self.trial.directory / "e2e-host" / "events.jsonl"
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("a", encoding="utf-8") as stream:
             _ = stream.write(json.dumps(event.model_dump(mode="json")) + "\n")
-
-    async def close(self, outcome: RelayOutcome) -> None:
-        await self.outcome_sink.close(outcome)
 
 
 class E2EHostEnvironment(RelayEnvironment):
