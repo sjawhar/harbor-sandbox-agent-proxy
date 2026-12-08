@@ -31,7 +31,8 @@ import pydantic
 from inspect_ai.agent import BridgedToolsSpec
 
 from . import model_events
-from .budget import TrialBudget
+from .budget import TokenBudgetConfig, TrialBudget
+from .budget_shadow import ShadowBudget
 from .config import RelayConfig
 from .connection import AgentConnection, served_connection_env
 from .conversation import BridgeConversationSelector
@@ -82,6 +83,8 @@ class TrialRelay:
     refusal_reason: str | None = None
     record_error: Exception | None = None
     budget: TrialBudget | None = dataclasses.field(default=None, init=False)
+    # With `enforce: false`, the budget only observes: it never refuses or changes a call.
+    shadow: ShadowBudget | None = dataclasses.field(default=None, init=False)
     _answered_agent_calls: int = 0
     _counts: dict[str, int] = dataclasses.field(
         default_factory=lambda: {
@@ -121,12 +124,15 @@ class TrialRelay:
         if self.port is None:
             self.port = self.config.port
         self._caller_keys.update((self.agent_key, self.verifier_key))
-        if self.config.token_budget is not None:
+        policy = self.config.token_budget
+        directory = self.trial.directory / "sandbox-agent-proxy"
+        if isinstance(policy, TokenBudgetConfig) and policy.enforce:
             self.budget = TrialBudget(
-                self.config.token_budget,
-                self.trial.directory / "sandbox-agent-proxy",
-                self.trial.name,
-                on_error=self._budget_error,
+                policy, directory, self.trial.name, on_error=self._budget_error
+            )
+        elif policy is not None:
+            self.shadow = ShadowBudget(
+                policy, directory, self.trial.name, protected=self.protected_values
             )
 
     def _budget_error(self, error: Exception) -> None:
@@ -285,6 +291,9 @@ class TrialRelay:
                     "phase": self.phase,
                     "error": repr(error),
                 }
+        # The shadow's writer drains only after the proxy stopped, for at most a second.
+        if self.shadow is not None:
+            await self.shadow.close()
         return self._outcome()
 
     def _outcome(self) -> RelayOutcome:
@@ -371,6 +380,7 @@ class TrialRelay:
                                 record_terminal_receipt=self.record_terminal_receipt,
                                 budget=self.budget,
                                 usage_only=self.config.record == "usage",
+                                shadow=self.shadow,
                             ),
                             port=self.port,
                             bridged_tools=self._bridged_tools,

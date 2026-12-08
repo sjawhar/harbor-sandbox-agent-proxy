@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import ClassVar, Final
 
 import pydantic
 
-if TYPE_CHECKING:
-    from .budget import TokenBudgetConfig
+from .budget import ShadowBudgetProposal, TokenBudgetConfig
 
 TABLE: Final = "sandbox_agent_proxy"
 
@@ -57,7 +56,9 @@ def read_bridged_servers(task_dir: Path) -> tuple[BridgedMcpServer, ...]:
     )
 
 
-def check_token_budget(task_dir: Path, budget: TokenBudgetConfig | None) -> None:
+def check_token_budget(
+    task_dir: Path, budget: TokenBudgetConfig | ShadowBudgetProposal | None
+) -> None:
     """Refuse a trial whose task requires an enforcing token budget
     (``token_budget_required``) unless the relay enforces exactly its
     ``token_budget_limit``."""
@@ -66,7 +67,7 @@ def check_token_budget(task_dir: Path, budget: TokenBudgetConfig | None) -> None
     parsed = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
     metadata = _TaskToml.model_validate(parsed).metadata.sandbox_agent_proxy
     if metadata.token_budget_required and (
-        budget is None
+        not isinstance(budget, TokenBudgetConfig)
         or not budget.enforce
         or metadata.token_budget_limit is None
         or budget.limit != metadata.token_budget_limit

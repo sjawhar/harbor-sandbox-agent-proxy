@@ -138,7 +138,8 @@ from .budget import (
     TrialBudget,
     encode_refusal_code,
 )
-from .budget_usage import UsageMeter
+from .budget_shadow import ShadowBudget, ShadowObservation
+from .budget_usage import Measurement, UsageMeter
 from .routing import ModelCall, RequestDialect, RouteCall, RouteRefused, endpoint_url
 
 if TYPE_CHECKING:
@@ -560,6 +561,7 @@ class _Forwarder:
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None
     budget: TrialBudget | None = None
     usage_only: bool = False
+    shadow: ShadowBudget | None = None
     usage: dict[RelayPhase, _PhaseUsage] = dataclasses.field(
         default_factory=lambda: {"agent": _PhaseUsage(), "verifier": _PhaseUsage()}
     )
@@ -591,9 +593,21 @@ def relay_methods(
     record_terminal_receipt: Callable[[RecordedByteCapReceipt], None] | None = None,
     budget: TrialBudget | None = None,
     usage_only: bool = False,
+    shadow: ShadowBudget | None = None,
 ) -> dict[str, GenerateMethod]:
     """Build the four handlers, optionally reporting one recorded-cap receipt per phase
-    and accounting the agent phase's calls against a per-trial token ``budget``."""
+    and accounting the agent phase's calls against a per-trial token ``budget``.
+
+    An enforcing ``budget`` gates and charges each agent call. A ``shadow``, or a
+    ``budget`` whose config does not enforce, only observes: every call is forwarded,
+    answered and recorded exactly as with no budget."""
+    if budget is not None and not budget.config.enforce:
+        shadow = shadow or ShadowBudget(
+            budget.config, budget.directory, budget.trial, ledger=budget
+        )
+        budget = None
+    if budget is not None and shadow is not None:
+        raise ValueError("choose one budget mode: enforcing or shadow")
     forwarder = _Forwarder(
         policy=policy,
         route=route,
@@ -602,6 +616,7 @@ def relay_methods(
         record_terminal_receipt=record_terminal_receipt,
         budget=budget,
         usage_only=usage_only,
+        shadow=shadow,
     )
     endpoints = (
         _Endpoint(
@@ -688,6 +703,11 @@ class _Call:
         self._budget_status: int = 400
         self._call_id: str = secrets.token_hex(16)
         self._plan: Plan | None = None
+        self._shadow: ShadowBudget | None = (
+            forwarder.shadow if self._phase == "agent" else None
+        )
+        self._shadow_surface_ok: bool = True
+        self._shadow_plan: Plan | None = None
 
     async def forward(self) -> dict[str, pydantic.JsonValue]:
         method = self._endpoint.method
@@ -721,7 +741,7 @@ class _Call:
             if body.get("model") != self._model:
                 body["model"] = self._model
             self._endpoint.normalize(body)
-            self._plan = self._budget_plan(body)
+            self._plan_budgets(body)
         except BudgetRefused as refusal:
             return await self._refuse_budget(method, refusal)
         except RouteRefused as refusal:
@@ -793,6 +813,8 @@ class _Call:
                 call_id=self._call_id,
                 budget_facts=self._budget_attempts,
                 meter_enabled=self._forwarder.budget is not None,
+                shadow=self._shadow,
+                shadow_plan=self._shadow_plan,
             )
             status, resp_body = answer.status, answer.body
             response_headers = _recorded_response_headers(
@@ -831,18 +853,27 @@ class _Call:
             if not recorded:
                 self._release_reservation(reservation_bytes)
 
-    def _budget_plan(self, body: dict[str, pydantic.JsonValue]) -> Plan | None:
-        """The budget's plan for this agent call's normalized ``body``, keyed by the
-        declared model the host's route matched when it names one."""
-        if self._budget is None:
-            return None
+    def _plan_budgets(self, body: dict[str, pydantic.JsonValue]) -> None:
+        """Plan this agent call's normalized ``body`` for the budget, or for the
+        shadow, keyed by the declared model the host's route matched when it names
+        one. The shadow plans a copy, so the forwarded body is left as it was."""
         assert self._model is not None
-        return self._budget.prepare(
-            self._endpoint.dialect,
-            self._model,
-            body,
-            profile_model=_declared_bare_name(self._caller_model),
-        )
+        profile_model = _declared_bare_name(self._caller_model)
+        if self._budget is not None:
+            self._plan = self._budget.prepare(
+                self._endpoint.dialect,
+                self._model,
+                body,
+                profile_model=profile_model,
+            )
+        if self._shadow is not None and self._shadow_surface_ok:
+            self._shadow_plan = self._shadow.prepare(
+                self._endpoint.dialect,
+                self._model,
+                body,
+                self._call_id,
+                profile_model=profile_model,
+            )
 
     def _adopt_host_call_id(self, headers: Mapping[str, str]) -> None:
         """Key a budgeted call by the host's own call id when its route sets one."""
@@ -851,7 +882,12 @@ class _Call:
 
     def _budget_preflight(self, body: dict[str, pydantic.JsonValue]) -> None:
         """Refuse an agent call once the budget has stopped admitting, and any request
-        shape the budget cannot bound, before confinement touches it."""
+        shape the budget cannot bound, before confinement touches it. A shadow only
+        records whether it would have refused the shape."""
+        if self._shadow is not None:
+            self._shadow_surface_ok = self._shadow.surface(
+                self._endpoint.dialect, body, self._call_id
+            )
         budget = self._budget
         if budget is None:
             return
@@ -978,23 +1014,32 @@ class _Call:
         assert self._forwarder.budget is not None
         return self._forwarder.budget.recorded_bytes()
 
+    def _recorded_bytes(self) -> int:
+        """The bytes this phase counts against its recording cap. An enforcing budget's
+        journal and snapshot count too; a shadow's files never do."""
+        budget = self._forwarder.budget
+        if self._compact_record:
+            return self._compact_recorded_bytes()
+        accounting = budget.accounting_bytes() if budget is not None else 0
+        return self._usage.recorded_bytes + accounting
+
     def _over_caps(self) -> bool:
         """Whether recording even a compact refusal would breach a count/byte cap."""
         return (
             self._usage.calls >= self._policy.max_calls
-            or self._usage.recorded_bytes >= self._policy.max_recorded_bytes
+            or self._recorded_bytes() >= self._policy.max_recorded_bytes
         )
 
     def _caps_refusal(self, request_size: int) -> str | None:
         """The per-phase cap this call breaches, or ``None`` when it is within every cap."""
         if self._compact_record:
             self._usage.recorded_bytes = self._compact_recorded_bytes()
+        recorded_bytes = self._recorded_bytes()
         if self._usage.calls >= self._policy.max_calls:
             return f"per-phase call cap of {self._policy.max_calls} reached"
         if (
-            self._usage.recorded_bytes > 0
-            and self._usage.recorded_bytes
-            + (0 if self._compact_record else request_size)
+            recorded_bytes > 0
+            and recorded_bytes + (0 if self._compact_record else request_size)
             > self._policy.max_recorded_bytes
         ):
             record_receipt = self._forwarder.record_terminal_receipt
@@ -1004,7 +1049,7 @@ class _Call:
                     RecordedByteCapReceipt(
                         phase=self._phase,
                         time=time.time(),
-                        recorded_bytes=self._usage.recorded_bytes,
+                        recorded_bytes=recorded_bytes,
                         cap=self._policy.max_recorded_bytes,
                     )
                 )
@@ -1065,6 +1110,8 @@ async def _send_with_retries(
     call_id: str = "",
     budget_facts: list[dict[str, object]] | None = None,
     meter_enabled: bool = False,
+    shadow: ShadowBudget | None = None,
+    shadow_plan: Plan | None = None,
 ) -> _Answer:
     """POST ``body`` in at most ``max_attempts`` attempts; return the final answer.
 
@@ -1090,17 +1137,27 @@ async def _send_with_retries(
     body is the ``plan``'s serialized ``wire`` bytes, and its own ``UsageMeter``
     measures the usage it is settled with when it ends, however it ends; each attempt's
     settled facts are appended to ``budget_facts``. ``meter_enabled`` without a budget
-    (the verifier's calls) measures each attempt without charging it.
+    (the verifier's calls) measures each attempt without charging it. A ``shadow``
+    queues each attempt's hypothetical admission and its measured settlement, and the
+    attempt is sent exactly as with no budget.
     """
     streaming = endpoint.provider is _Provider.GOOGLE or body.get("stream") is True
     wire = plan.wire if plan is not None else None
     last_transport: _Answer | None = None
     for attempt in range(max_attempts):
-        meter = (
-            UsageMeter(endpoint.dialect, plan.branches if plan else 1, streaming)
-            if meter_enabled
-            else None
-        )
+        observation: ShadowObservation | None = None
+        if shadow is not None:
+            branches = shadow_plan.branches if shadow_plan else 1
+            meter = shadow.meter(
+                endpoint.dialect, branches, streaming, call_id, attempt + 1
+            )
+            observation = shadow.admit(shadow_plan, call_id, attempt + 1)
+        else:
+            meter = (
+                UsageMeter(endpoint.dialect, plan.branches if plan else 1, streaming)
+                if meter_enabled
+                else None
+            )
         item = None
         if budget is not None:
             assert plan is not None  # a budgeted call is always prepared
@@ -1128,13 +1185,25 @@ async def _send_with_retries(
             connect_failed = isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
             last_transport = _transport_answer(method, exc)
         finally:
-            if meter is not None:
+            status = None if answer is None else answer.status
+            if shadow is not None:
+                _settle_shadow(
+                    shadow,
+                    observation,
+                    meter,
+                    plan=shadow_plan,
+                    call_id=call_id,
+                    attempt=attempt + 1,
+                    status=status,
+                    connect_failed=connect_failed,
+                )
+            elif meter is not None:
                 facts = _settle_attempt(
                     budget,
                     item,
                     meter,
                     attempt=attempt + 1,
-                    status=None if answer is None else answer.status,
+                    status=status,
                     connect_failed=connect_failed,
                 )
                 if budget_facts is not None:
@@ -1180,7 +1249,22 @@ def _settle_attempt(
             rule=RULE,
         )
     opened = meter.http_status
-    terminal_error = (
+    return budget.settle(
+        item,
+        usage,
+        sent=True,
+        status=opened if opened is not None else status,
+        connect_failed=connect_failed,
+        terminal_error=_terminal_error(usage, opened, status, connect_failed),
+    )
+
+
+def _terminal_error(
+    usage: Measurement, opened: int | None, status: int | None, connect_failed: bool
+) -> bool:
+    """Whether an attempt whose usage is complete still ended in an error: it raised,
+    or its response opened with a 2xx and then failed."""
+    return (
         usage.complete
         and not connect_failed
         and (
@@ -1188,13 +1272,32 @@ def _settle_attempt(
             or (status >= 400 and opened is not None and 200 <= opened < 300)
         )
     )
-    return budget.settle(
-        item,
+
+
+def _settle_shadow(
+    shadow: ShadowBudget,
+    observation: ShadowObservation | None,
+    meter: UsageMeter | None,
+    *,
+    plan: Plan | None,
+    call_id: str,
+    attempt: int,
+    status: int | None,
+    connect_failed: bool,
+) -> None:
+    """Queue one ended attempt's shadow settlement, with what its meter measured."""
+    usage = meter.measurement() if meter is not None else Measurement()
+    opened = meter.http_status if meter is not None else None
+    shadow.settle(
+        observation,
         usage,
-        sent=True,
+        plan=plan,
+        call_id=call_id,
+        attempt=attempt,
         status=opened if opened is not None else status,
+        response_status=status,
         connect_failed=connect_failed,
-        terminal_error=terminal_error,
+        terminal_error=_terminal_error(usage, opened, status, connect_failed),
     )
 
 

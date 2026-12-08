@@ -34,6 +34,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StrictBool,
     StrictInt,
     model_validator,
@@ -153,6 +154,10 @@ class TokenBudgetConfig(BaseModel):
 
     @model_validator(mode="after")
     def bounds_complete(self) -> Self:
+        # A shadow only observes, so its bounds may be incomplete; what it would have
+        # refused is recorded instead.
+        if not self.enforce:
+            return self
         if set(self.output_ceiling) != set(self.profiles):
             raise ValueError(
                 "every routed model needs an output ceiling and bound profile"
@@ -164,6 +169,22 @@ class TokenBudgetConfig(BaseModel):
         for model, p in self.profiles.items():
             if p.outside_output_thinking and model not in self.thinking_ceiling:
                 raise ValueError("outside-output thinking requires a ceiling")
+        return self
+
+
+class ShadowBudgetProposal(BaseModel):
+    """A ``token_budget`` with ``enforce: false`` that is not a valid budget: the shadow
+    still observes the trial, and records every call it would refuse for the invalid
+    policy."""
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonValue] = Field(init=False)
+    enforce: StrictBool
+
+    @model_validator(mode="after")
+    def disabled_only(self) -> Self:
+        if self.enforce:
+            raise ValueError("an unvalidated proposal requires enforce:false")
         return self
 
 
@@ -364,10 +385,15 @@ class TrialBudget:
             self.release_writer()
             raise
 
+    def accounting_bytes(self) -> int:
+        """The bytes the journal and the snapshot hold."""
+        paths = (self.journal_path, self.snapshot_path)
+        return sum(path.stat().st_size for path in paths if path.exists())
+
     def recorded_bytes(self) -> int:
         """The bytes the journal, the snapshot and usage.jsonl hold."""
-        paths = [self.journal_path, self.snapshot_path, self.directory / "usage.jsonl"]
-        return sum(path.stat().st_size for path in paths if path.exists())
+        usage = self.directory / "usage.jsonl"
+        return self.accounting_bytes() + (usage.stat().st_size if usage.exists() else 0)
 
     def prepare(
         self,
@@ -891,6 +917,10 @@ class TrialBudget:
         finally:
             self.release_writer()
         return self.record()
+
+    def pending_attempts(self) -> list[Attempt]:
+        """The admitted attempts whose charge has not committed yet."""
+        return list(self._attempts.values())
 
     def release_writer(self) -> None:
         if not self._lock.closed:
