@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** `EventSink` gains a required `started(event)` method, which receives each pending event; `record` completes it later under the same `uuid`. A sink written for 0.2.0 must add it, a no-op being enough. The default `JsonOutcomeSink` ignores pending events.
+- Each model call the relay forwards reaches the sink twice: before the gateway sees it, as a pending `ModelEvent` (`pending` true, the request's input, tools, tool choice and config, empty `choices`, no `call`); and when it is answered, as its completed `ModelEvent` with the same `uuid`, which replaces the pending one. A call refused before forwarding is never started, and the errored event of a call whose request does not convert arrives alone. Both record modes send pending events to the sink.
+- A completed `ModelEvent` names the call's retries (`retries`, `RelayCall.attempts` less one) and has the call's `uuid`.
+- `RelayCall` gains `attempts`, how many attempts the forwarder made upstream, left out of the record while it is 1, and `uuid`, which is always written. Each record therefore grows by the `uuid` key (46 bytes) and, for a retried call, the `attempts` key; the recorded-byte cap and a usage line's `recorded_bytes` count them. Both keys come last, so the bytes before them are those of 0.2.0.
+- `relay_methods` takes an optional `started` callback, which receives a `RelayCallStarted` (the call's uuid, phase, time, method, provider, dialect, model, body as forwarded and headers without auth) for each call before it is sent. A callback that fails raises out of the handler before the call is sent, as a failing `record` does, and the call's cap reservation is released.
+- A call the gateway has not answered when the trial ends (the proxy stops with the call in flight) is completed by `TrialRelay.close` as an errored `ModelEvent` (`error` "the trial ended before the gateway answered", a `call` with the forwarded body and no response), which full mode also keeps in the outcome's events. The outcome's `counts` gain `unanswered_calls`, which counts these calls; they have no call record.
+
 ## 0.2.0
 
 - `record` (default `full`) chooses what the relay keeps. No earlier release had usage mode.

@@ -12,7 +12,13 @@ answered, or whose bodies the converters cannot read, is an errored event (empty
 is visible with its status and betas. When the caller got the gateway's answer
 (``answered_body``) but its request or response does not convert, the same metadata also
 names the type of the converter's error (``conversion_error_type``). Only a refused caller
-(a wrong key) yields no event.
+(a wrong key) yields no event. The event has the call's ``uuid`` and names the retries
+the call made (``RelayCall.attempts`` less one).
+
+A call the relay forwards is first a pending event (``pending_model_event``): the same
+``uuid`` and request side, no output yet. Its completed event replaces it; one the
+gateway never answered before the trial ended is completed as an error
+(``unanswered_model_event``).
 
 ``tool_events_between`` gives the ``ToolEvent`` for each tool call one model call
 proposed that the next call's request answers, the event Inspect records a tool call with.
@@ -23,7 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import TYPE_CHECKING, Final, Literal, TypeGuard, TypeIs
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeGuard, TypeIs
 
 import inspect_ai.event
 import inspect_ai.model
@@ -33,6 +39,7 @@ import pydantic
 from ._inspect_compat import BridgePolicyError
 
 if TYPE_CHECKING:
+    import datetime
     from collections.abc import Mapping, Sequence
 
     from anthropic.types import MessageParam
@@ -40,7 +47,7 @@ if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
     from openai.types.responses import ResponseInputItemParam
 
-    from .relay import RelayCall
+    from .relay import RelayCall, RelayCallStarted
 
 # The headers a call's relay facts name: what the gateway's acceptance of an Anthropic
 # request depends on.
@@ -51,6 +58,9 @@ RELAY_METADATA_KEY: Final = "sandbox_agent_proxy"
 # The relay metadata key that names the type of the error a body of an answered call
 # raised in conversion.
 _CONVERSION_ERROR_TYPE_KEY: Final = "conversion_error_type"
+
+# The error of a call's event when the trial ended before the gateway answered it.
+UNANSWERED_ERROR: Final = "the trial ended before the gateway answered"
 
 
 class ModelCallConversionError(ValueError):
@@ -84,6 +94,22 @@ class _Request:
 _NO_REQUEST = _Request(
     messages=[], tools=[], tool_choice="none", config=inspect_ai.model.GenerateConfig()
 )
+
+
+class _RelayedRequest(Protocol):
+    """What a model event's request side is read from: a recorded or a started call."""
+
+    @property
+    def method(self) -> str: ...
+
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def model(self) -> str | None: ...
+
+    @property
+    def request(self) -> pydantic.JsonValue: ...
 
 
 def relay_facts(call: RelayCall) -> dict[str, pydantic.JsonValue]:
@@ -157,18 +183,83 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
     if conversion_error is not None:
         facts[_CONVERSION_ERROR_TYPE_KEY] = type(conversion_error).__name__
     return inspect_ai.event.ModelEvent(
+        uuid=call.uuid,
         model=_event_model(call),
         input=request.messages,
         tools=request.tools,
         tool_choice=request.tool_choice,
         config=request.config,
         output=output,
+        retries=call.attempts - 1,
         error=failure,
         call=model_call,
         metadata={RELAY_METADATA_KEY: facts},
         timestamp=call.ts_request,
         completed=call.ts_response,
         working_time=latency if failure is None else None,
+    )
+
+
+async def pending_model_event(
+    started: RelayCallStarted,
+) -> inspect_ai.event.ModelEvent | None:
+    """The pending ``ModelEvent`` of a call the relay is about to forward, or ``None``
+    when its request does not convert; that call's completed event, the errored event
+    ``model_event_from_call`` makes of it, then stands alone.
+
+    It holds the call's ``uuid``, time and request side (input, tools, tool choice and
+    config), empty ``choices`` and no ``call``; its relay metadata names only the phase.
+    The call's completed event has the same ``uuid`` and replaces it. An error a
+    converter raises for a body it cannot read means no event; any other, an SDK's
+    ``PrerequisiteError`` among them, propagates, as it does from
+    ``model_event_from_call``.
+    """
+    try:
+        request = await _convert_request(started)
+    except _REQUEST_CONVERSION_ERRORS:
+        return None
+    return inspect_ai.event.ModelEvent(
+        uuid=started.uuid,
+        model=_event_model(started),
+        input=request.messages,
+        tools=request.tools,
+        tool_choice=request.tool_choice,
+        config=request.config,
+        output=inspect_ai.model.ModelOutput(model=started.model or "", choices=[]),
+        metadata={RELAY_METADATA_KEY: {"phase": started.phase}},
+        timestamp=started.ts_request,
+        pending=True,
+    )
+
+
+async def unanswered_model_event(
+    started: RelayCallStarted, *, at: datetime.datetime
+) -> inspect_ai.event.ModelEvent:
+    """The completed ``ModelEvent`` of a started call the gateway had not answered when
+    the trial ended at ``at``: the pending event's request side (empty when its request
+    does not convert), empty ``choices``, ``error`` ``UNANSWERED_ERROR``, and a
+    ``call`` that holds the forwarded body, no response and ``error`` true."""
+    try:
+        request = await _convert_request(started)
+    except _REQUEST_CONVERSION_ERRORS:
+        request = _NO_REQUEST
+    model_call = inspect_ai.model.ModelCall.create(_body_object(started.request), None)
+    model_call.error = True
+    return inspect_ai.event.ModelEvent(
+        uuid=started.uuid,
+        model=_event_model(started),
+        input=request.messages,
+        tools=request.tools,
+        tool_choice=request.tool_choice,
+        config=request.config,
+        output=inspect_ai.model.ModelOutput(
+            model=started.model or "", choices=[], error=UNANSWERED_ERROR
+        ),
+        error=UNANSWERED_ERROR,
+        call=model_call,
+        metadata={RELAY_METADATA_KEY: {"phase": started.phase}},
+        timestamp=started.ts_request,
+        completed=at,
     )
 
 
@@ -278,7 +369,7 @@ def _tool_result(
     return parts
 
 
-def _event_model(call: RelayCall) -> str:
+def _event_model(call: _RelayedRequest) -> str:
     """The model the request named, qualified by its provider as Inspect names models."""
     return call.provider if call.model is None else f"{call.provider}/{call.model}"
 
@@ -325,7 +416,7 @@ async def _convert_response(
             raise ModelCallConversionError(f"relay method {method!r} has no converter")
 
 
-async def _convert_request(call: RelayCall) -> _Request:
+async def _convert_request(call: _RelayedRequest) -> _Request:
     body = call.request
     if not isinstance(body, dict):
         raise ModelCallConversionError(f"relay request is not an object: {body!r}")

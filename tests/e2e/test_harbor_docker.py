@@ -491,6 +491,7 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         "agent_calls": 2,
         "failed_calls": 0,
         "refused_calls": 0,
+        "unanswered_calls": 0,
         "unconverted_calls": 0,
         "verifier_calls": 1,
     }
@@ -509,16 +510,33 @@ def test_stock_harbor_relays_model_calls_without_exposing_host_key(
         for event in payload["events"]
         if event["event"] == "model"
     ] == ["agent", "agent", "verifier"]
+    # The outcome keeps completed events only, and each call's event has its uuid.
+    assert [event["pending"] for event in payload["events"]] == [None] * len(
+        payload["events"]
+    )
+    assert [call["uuid"] for call in payload["calls"]] == [
+        event["uuid"] for event in payload["events"] if event["event"] == "model"
+    ]
     assert HOST_KEY not in outcome.read_text(encoding="utf-8")
 
     if host == "subclass":
         [events] = (tmp_path / "jobs").glob("**/e2e-host/events.jsonl")
-        assert [event["event"] for event in _capture_rows(events)] == [
-            "model",
-            "tool",
-            "model",
-            "model",
-            "tool",
+        rows = list(_capture_rows(events))
+        # The host's sink gets each model call pending before the gateway answers it,
+        # then completed under the same uuid.
+        assert [(row["event"], row["pending"]) for row in rows] == [
+            ("model", True),
+            ("model", None),
+            ("model", True),
+            ("tool", None),
+            ("model", None),
+            ("model", True),
+            ("model", None),
+            ("tool", None),
+        ]
+        model_rows = [row for row in rows if row["event"] == "model"]
+        assert [row["uuid"] for row in model_rows[::2]] == [
+            row["uuid"] for row in model_rows[1::2]
         ]
         assert HOST_KEY not in events.read_text(encoding="utf-8")
 

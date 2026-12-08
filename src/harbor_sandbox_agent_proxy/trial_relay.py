@@ -40,6 +40,7 @@ from .relay import (
     GATEWAY_TIMEOUT,
     RecordedByteCapReceipt,
     RelayCall,
+    RelayCallStarted,
     RelayPhase,
     RelayPolicy,
     mint_caller_key,
@@ -88,8 +89,11 @@ class TrialRelay:
             "failed_calls": 0,
             "refused_calls": 0,
             "unconverted_calls": 0,
+            "unanswered_calls": 0,
         }
     )
+    # Each call the forwarder started whose record has not arrived yet, by its uuid.
+    _pending: dict[str, RelayCallStarted] = dataclasses.field(default_factory=dict)
     _dropped_betas: set[str] = dataclasses.field(default_factory=set)
     _terminal_receipts: dict[RelayPhase, RecordedByteCapReceipt] = dataclasses.field(
         default_factory=dict
@@ -231,7 +235,11 @@ class TrialRelay:
         self.refusal_reason = None
 
     async def close(self) -> RelayOutcome:
-        """Stop the proxy and return every fact the host-side environment needs."""
+        """Stop the proxy and return every fact the host-side environment needs.
+
+        A call the forwarder started whose record never came (the proxy cancelled it
+        while the gateway had not answered) is completed then, as an errored event the
+        sink records, and counted in ``unanswered_calls``."""
         task, self._proxy_task = self._proxy_task, None
         stop, self._proxy_stop = self._proxy_stop, None
         if stop is not None:
@@ -253,7 +261,30 @@ class TrialRelay:
                     "phase": self.phase,
                     "error": repr(error),
                 }
+        await self._complete_unanswered()
         return self._outcome()
+
+    async def _complete_unanswered(self) -> None:
+        """Complete each started call that has no record as an errored event.
+
+        The outcome must still be returned when the sink fails here, so the first sink
+        failure is kept in ``record_error`` (as ``record`` keeps it) and logged."""
+        pending, self._pending = self._pending, {}
+        ended = datetime.datetime.now(datetime.UTC)
+        for started in pending.values():
+            self._counts["unanswered_calls"] += 1
+            try:
+                event = await model_events.unanswered_model_event(started, at=ended)
+                if self.config.record == "full":
+                    self.events.append(event)
+                await self.sink.record(event)
+            except Exception as error:
+                logger.warning(
+                    "The trial relay could not record an unanswered call",
+                    exc_info=True,
+                )
+                if self.record_error is None:
+                    self.record_error = error
 
     def _outcome(self) -> RelayOutcome:
         return RelayOutcome(
@@ -336,6 +367,7 @@ class TrialRelay:
                                 record=self.record,
                                 client=client,
                                 record_terminal_receipt=self.record_terminal_receipt,
+                                started=self.started,
                             ),
                             port=self.port,
                             bridged_tools=self._bridged_tools,
@@ -529,8 +561,25 @@ class TrialRelay:
         """Keep at most the first recorded-byte-cap receipt for each phase."""
         self._terminal_receipts.setdefault(receipt.phase, receipt)
 
+    async def started(self, started: RelayCallStarted) -> None:
+        """Pass the pending model event of a call the forwarder is about to send to the
+        sink, in either record mode, and hold the call until its record completes it.
+
+        The first sink failure is preserved and re-raised, as ``record`` does; a call
+        whose pending event the sink refused is not held, since it is never sent."""
+        try:
+            event = await model_events.pending_model_event(started)
+            if event is not None:
+                await self.sink.started(event)
+        except Exception as error:
+            if self.record_error is None:
+                self.record_error = error
+            raise
+        self._pending[started.uuid] = started
+
     async def record(self, call: RelayCall) -> None:
         """Append one call and its Inspect events, preserving the first sink failure."""
+        self._pending.pop(call.uuid, None)
         if self.config.record == "usage":
             await self._record_usage(call)
             return

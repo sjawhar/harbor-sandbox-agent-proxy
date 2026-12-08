@@ -63,7 +63,8 @@ default host, or name a subclass that overrides the host seam:
 call payloads and Inspect events for the outcome and the verifier's conversation. With `"usage"` it
 keeps neither: the outcome's `calls` and `events` stay empty, so outcome.json holds no
 request or response, and the verifier's conversation is refused. The event sink still
-receives each model event as it happens. Each model call the relay records, and each
+receives each event as it happens, pending and completed (see [Event sink](#event-sink)).
+Each model call the relay records, and each
 bridged tool call refused outside the agent's turn, appends one line of usage metadata
 to `sandbox-agent-proxy/usage.jsonl`:
 
@@ -125,8 +126,8 @@ these set, they change no record and no usage line.
   call's record keeps both names.
 * `protected_values()` returns values that must neither enter the sandbox nor appear
   in records. The default returns the configured default-route keys.
-* `open_event_sink(trial)` opens the destination for the trial's Inspect events. The
-  default writes the redacted JSON outcome at
+* `open_event_sink(trial)` opens the destination for the trial's Inspect events
+  ([Event sink](#event-sink)). The default writes the redacted JSON outcome at
   `sandbox-agent-proxy/outcome.json`; sink I/O failures propagate.
 * `bridged_tool_servers()` returns task-local MCP servers. The default reads
   `[metadata.sandbox_agent_proxy].bridged_mcp_servers` from the task's `task.toml`;
@@ -169,6 +170,38 @@ harbor run --config job.json --yes --plugin sandbox-agent-proxy
 
 The included e2e suite drives this command against Harbor's Docker environment and
 checks the recorded outcome.
+
+## Event sink
+
+An `EventSink` receives one trial's Inspect events as they happen, and its outcome once
+the trial ends. It has three async methods:
+
+* `started(event)` receives a pending event (`pending` true) when the work it stands for
+  begins.
+* `record(event)` receives each completed event. One that completes a pending event has
+  the same `uuid` and replaces it. An event that had no pending one arrives here alone.
+* `close(outcome)` receives the trial's `RelayOutcome`, once. Every pending event has
+  been completed by then.
+
+A failure in `started` or `record` propagates to the relay, which keeps the first one as
+the outcome's `record_error`; in the agent's turn it fails the trial. Both record modes
+send every event to the sink; `usage` mode keeps none in the outcome. The default
+`JsonOutcomeSink` ignores pending events and writes the completed ones, redacted, in
+outcome.json.
+
+Each model call the relay forwards reaches `started` as a pending `ModelEvent` before the
+gateway sees it: the request's input, tools, tool choice and config, empty `choices` and
+no `call`. Its completed `ModelEvent` has the same `uuid`, which is also the call's
+`RelayCall.uuid`, and names the call's `retries` (`RelayCall.attempts` less one). A call
+refused before forwarding (a wrong key, an undeclared model, a cap) is never started: its
+errored event arrives alone, as does the errored event of a call whose request does not
+convert. A call the gateway has not answered when the trial ends is completed as an
+errored event (`error` "the trial ended before the gateway answered") and counted in the
+outcome's `unanswered_calls`.
+
+A host that builds the handlers itself with `relay_methods` passes `started` to receive
+a `RelayCallStarted` for each call before its request is sent, with the uuid its
+`RelayCall` later carries.
 
 ## Development
 

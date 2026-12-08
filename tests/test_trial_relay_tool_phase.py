@@ -79,8 +79,12 @@ def ping(ran: list[str]) -> inspect_ai.tool.Tool:
 
 class _Sink(EventSink):
     def __init__(self) -> None:
+        self.pending: list[inspect_ai.event.Event] = []
         self.events: list[inspect_ai.event.Event] = []
         self.outcome: RelayOutcome | None = None
+
+    async def started(self, event: inspect_ai.event.Event) -> None:
+        self.pending.append(event)
 
     async def record(self, event: inspect_ai.event.Event) -> None:
         self.events.append(event)
@@ -293,6 +297,7 @@ async def test_a_claude_code_trials_granted_call_is_refused_outside_the_agents_t
         "failed_calls": 0,
         "refused_calls": 0,
         "unconverted_calls": 0,
+        "unanswered_calls": 0,
     }
 
 

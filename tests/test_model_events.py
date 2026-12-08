@@ -302,6 +302,115 @@ async def test_an_unauthenticated_call_has_no_event() -> None:
     assert await model_events.model_event_from_call(call) is None
 
 
+def _started(**fields: object) -> relay.RelayCallStarted:
+    """The started call ``_call()`` completes: its request, before any answer."""
+    call = _call()
+    base: _Json = {
+        "uuid": "call-uuid-1",
+        "phase": call.phase,
+        "ts_request": _T0.isoformat(),
+        "method": call.method,
+        "provider": call.provider,
+        "dialect": "messages",
+        "model": call.model,
+        "request": call.request,
+        "headers": {"anthropic-version": "2023-06-01"},
+    }
+    return relay.RelayCallStarted.model_validate({**base, **fields})
+
+
+def _turns(messages: list[inspect_ai.model.ChatMessage]) -> list[tuple[str, str]]:
+    return [(message.role, message.text) for message in messages]
+
+
+async def test_a_started_call_is_a_pending_event_its_completed_call_replaces() -> None:
+    """The pending event holds what the request says, no output, no call and no end
+    time; the call's completed event has the same uuid and all of what the pending one
+    has."""
+    started = _started()
+
+    pending = await model_events.pending_model_event(started)
+    completed = await _event(_call(uuid=started.uuid))
+
+    assert pending is not None
+    assert pending.pending is True and completed.pending is None
+    assert pending.uuid == completed.uuid == "call-uuid-1"
+    assert pending.timestamp == completed.timestamp == _T0
+    assert pending.completed is None and pending.working_time is None
+    assert pending.model == completed.model == "anthropic/claude-x"
+    assert _turns(pending.input) == _turns(completed.input) == [("user", "hi")]
+    assert (pending.tools, pending.tool_choice, pending.config) == (
+        completed.tools,
+        completed.tool_choice,
+        completed.config,
+    )
+    assert pending.output.choices == [] and pending.error is None
+    assert pending.call is None
+    assert pending.metadata == {model_events.RELAY_METADATA_KEY: {"phase": "agent"}}
+
+
+async def test_a_started_call_whose_request_does_not_convert_has_no_pending_event() -> (
+    None
+):
+    """Its completed event is the errored event a request that does not convert gets."""
+    started = _started(request={"model": "claude-x", "messages": "not a list"})
+
+    assert await model_events.pending_model_event(started) is None
+
+
+async def test_a_calls_event_takes_the_calls_uuid_and_names_its_retries() -> None:
+    once, thrice = _call(), _call(attempts=3)
+    refused = _call(
+        status=None,
+        request={"__refused__": "request rejected before forwarding", "keys": []},
+        response={"status": None, "message": "generate_anthropic: refused"},
+        refused="generate_anthropic: refused",
+    )
+
+    events = [await _event(call) for call in (once, thrice, refused)]
+
+    assert [(event.uuid, event.retries) for event in events] == [
+        (once.uuid, 0),
+        (thrice.uuid, 2),
+        (refused.uuid, 0),
+    ]
+    assert len({once.uuid, thrice.uuid, refused.uuid}) == 3
+
+
+async def test_a_started_call_the_gateway_never_answered_completes_as_an_error() -> (
+    None
+):
+    """The completion holds the pending event's request, the relay's own error, the time
+    the trial ended, and the forwarded body with no response."""
+    started = _started()
+
+    pending = await model_events.pending_model_event(started)
+    event = await model_events.unanswered_model_event(started, at=_T1)
+
+    assert pending is not None
+    assert event.uuid == started.uuid and event.pending is None
+    assert event.error == "the trial ended before the gateway answered"
+    assert event.output.choices == [] and event.output.error == event.error
+    assert (event.timestamp, event.completed, event.working_time) == (_T0, _T1, None)
+    assert _turns(event.input) == _turns(pending.input)
+    assert event.model == pending.model
+    assert event.call is not None
+    assert event.call.request == started.request and event.call.response is None
+    assert event.call.error is True
+    assert event.metadata == {model_events.RELAY_METADATA_KEY: {"phase": "agent"}}
+
+
+async def test_an_unanswered_call_whose_request_does_not_convert_still_completes() -> (
+    None
+):
+    started = _started(request={"model": "claude-x", "messages": "not a list"})
+
+    event = await model_events.unanswered_model_event(started, at=_T1)
+
+    assert event.uuid == started.uuid and event.input == []
+    assert event.error == "the trial ended before the gateway answered"
+
+
 async def test_an_event_records_the_beta_header_and_the_body_the_forwarder_sent() -> (
     None
 ):

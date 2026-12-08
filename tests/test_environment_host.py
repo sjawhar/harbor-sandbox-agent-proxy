@@ -33,8 +33,12 @@ from tests.test_relay_environment import _empty_relay_outcome, _environment, _in
 @dataclasses.dataclass
 class RecordingSink(EventSink):
     order: list[str]
+    pending: list[object] = dataclasses.field(default_factory=list)
     records: list[object] = dataclasses.field(default_factory=list)
     outcomes: list[RelayOutcome] = dataclasses.field(default_factory=list)
+
+    async def started(self, event: object) -> None:
+        self.pending.append(event)
 
     async def record(self, event: object) -> None:
         self.records.append(event)

@@ -35,6 +35,7 @@ def _outcome(
             "failed_calls": 0,
             "refused_calls": 0,
             "unconverted_calls": 0,
+            "unanswered_calls": 0,
         },
         dropped_betas=frozenset({"experimental"}) if mode == "relay" else frozenset(),
         refusal_reason=(
@@ -103,6 +104,29 @@ async def test_json_outcome_sink_writes_redacted_inspect_events(
     assert written["mode"] == "relay"
     assert written["events"][0]["model"] == "anthropic/claude-test"
     assert written["events"][0]["metadata"] == {"host_key": "[REDACTED]"}
+
+
+async def test_json_outcome_sink_writes_nothing_for_a_pending_event(
+    tmp_path: Path,
+) -> None:
+    """The default sink is an outcome file, written whole on close from the completed
+    events, so a pending event leaves no file behind."""
+    sink = JsonOutcomeSink(
+        TrialIdentity(name="trial-1", directory=tmp_path), protected=frozenset
+    )
+    event = inspect_ai.event.ModelEvent(
+        model="anthropic/claude-test",
+        input=[],
+        tools=[],
+        tool_choice="none",
+        config=inspect_ai.model.GenerateConfig(),
+        output=inspect_ai.model.ModelOutput(model="claude-test", choices=[]),
+        pending=True,
+    )
+
+    await sink.started(event)
+
+    assert list(tmp_path.iterdir()) == []
 
 
 async def test_json_outcome_sink_serializes_only_the_five_receipt_scalars(
