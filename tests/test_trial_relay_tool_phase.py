@@ -791,3 +791,42 @@ async def test_a_cancelled_scope_still_records_the_served_tools_completion(
     [cancelled] = sink.events
     assert isinstance(cancelled, inspect_ai.event.ToolEvent)
     assert cancelled.error is not None and cancelled.error.type == "cancelled"
+
+
+async def test_a_turn_end_cancelled_while_it_writes_a_tools_error_leaves_it_for_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of the turn is cancelled while it writes a running tool's error; the
+    tool stays running, and close completes it."""
+    entered = asyncio.Event()
+    sink = _GatedErrorSink()
+
+    async with _opened(
+        monkeypatch,
+        require_proposal=False,
+        tool=_blocking(entered, asyncio.Event()),
+        sink=sink,
+    ) as harness:
+        running = asyncio.create_task(harness.call())
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        ending = asyncio.create_task(harness.relay.end_agent_phase())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        ending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ending
+        sink.gate.set()
+        outcome = await harness.relay.close()
+        running.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await running
+
+    [pending] = sink.pending
+    errors = [
+        event.error.message
+        for event in outcome.events
+        if isinstance(event, inspect_ai.event.ToolEvent)
+        and event.uuid == pending.uuid
+        and event.error is not None
+    ]
+    assert errors == ["the trial ended before the tool returned"]

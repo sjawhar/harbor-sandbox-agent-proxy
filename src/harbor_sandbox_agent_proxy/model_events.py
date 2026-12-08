@@ -402,23 +402,45 @@ class ToolCallTracker:
                 return pending
         return None
 
+    def unanswered(self) -> list[str]:
+        """The id of each call still pending, in the order they were proposed."""
+        return list(self._pending)
+
+    def take(self, call_id: str) -> inspect_ai.event.ToolEvent | None:
+        """The pending event of ``call_id``, which is no longer pending here; None when
+        it is not pending (a request answered it, or a served call claimed it)."""
+        return self._pending.pop(call_id, None)
+
+    def restore(self, pending: inspect_ai.event.ToolEvent) -> None:
+        """Hold ``pending`` again, as ``take`` found it."""
+        self._pending[pending.id] = pending
+
     def close(
         self, *, at: datetime.datetime, reason: str = UNANSWERED_TOOL_CALL
     ) -> list[inspect_ai.event.ToolEvent]:
         """The errored completion, naming ``reason``, of each call still pending when
         the agent stopped answering at ``at``; none is pending after."""
-        pending, self._pending = self._pending, {}
+        taken = [self.take(call_id) for call_id in self.unanswered()]
         return [
-            event.model_copy(
-                update={
-                    "pending": None,
-                    "error": inspect_ai.tool.ToolCallError("unknown", reason),
-                    "completed": at,
-                    "working_time": (at - event.timestamp).total_seconds(),
-                }
-            )
-            for event in pending.values()
+            unanswered_tool_event(event, at=at, reason=reason)
+            for event in taken
+            if event is not None
         ]
+
+
+def unanswered_tool_event(
+    pending: inspect_ai.event.ToolEvent, *, at: datetime.datetime, reason: str
+) -> inspect_ai.event.ToolEvent:
+    """The errored completion, naming ``reason``, of a tool call no request or served
+    call completed by ``at``."""
+    return pending.model_copy(
+        update={
+            "pending": None,
+            "error": inspect_ai.tool.ToolCallError("unknown", reason),
+            "completed": at,
+            "working_time": (at - pending.timestamp).total_seconds(),
+        }
+    )
 
 
 def _tool_result(

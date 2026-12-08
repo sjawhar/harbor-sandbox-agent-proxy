@@ -71,6 +71,11 @@ class EventSink(Protocol):
     an error, and a call or tool that finishes after all completes it again. An event
     that had no pending one reaches ``record`` alone. ``close`` receives the outcome
     once; its ``events`` hold each event's last revision, where its first one was.
+
+    A sink must not call back into the relay (``TrialRelay.record``, ``close`` or
+    ``end_agent_phase``) from these methods: the relay writes the errors a turn or the
+    trial ends with while it holds a lock that those wait for, so such a call would
+    never return.
     """
 
     async def started(self, event: inspect_ai.event.Event) -> None: ...

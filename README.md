@@ -188,6 +188,10 @@ the trial ends. It has three async methods:
   been completed by then, and the outcome's `events` hold each event's last revision,
   where its first one was.
 
+A sink must not call back into the relay from these methods: the relay writes the errors
+a turn or the trial ends with while holding a lock that its `record`, `close` and
+`end_agent_phase` wait for.
+
 A failure in `started` or `record` propagates to the relay, which keeps the first one as
 the outcome's `record_error`; in the agent's turn it fails the trial. Both record modes
 send every event to the sink; `usage` mode keeps none in the outcome. The default

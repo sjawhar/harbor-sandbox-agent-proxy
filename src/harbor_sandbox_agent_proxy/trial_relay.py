@@ -289,33 +289,54 @@ class TrialRelay:
         record (each counted in ``unanswered_calls``): at the end of the agent's turn
         only the agent's calls, at the end of the trial every one.
 
-        Everything it completes is taken from the registries at once, before the first
-        write, so a call answered or abandoned meanwhile is not taken twice. It writes
-        while it holds ``_completing``: a call or tool that finishes after all waits for
-        that lock, so its completion is written after, and supersedes, the error."""
+        It writes while it holds ``_completing``: a call or tool it took that finishes
+        after all waits for that lock, so its completion is written after, and
+        supersedes, the error. Each is taken from its registry just before its own
+        write, so one answered meanwhile is skipped, and one whose write is cancelled is
+        put back, with every one not yet taken left in place, for ``close`` to
+        complete."""
         async with self._completing:
             at = datetime.datetime.now(datetime.UTC)
-            running, self._running_tools = self._running_tools, {}
-            tools = [
-                *self._tools.close(at=at, reason=ended.tool_call),
-                *(
-                    _unfinished(tool, at=at, reason=ended.tool)
-                    for tool in running.values()
-                ),
-            ]
-            calls = [
-                started
-                for started in list(self._pending.values())
-                if (ended is _TRIAL_ENDED or started.phase == "agent")
-                and self._pending.pop(started.uuid, None) is not None
-            ]
-            if ended is _TURN_ENDED:
-                self._ended_unanswered.update(started.uuid for started in calls)
-            for tool in tools:
-                with self._keeping_failure():
-                    await self._record_event(tool)
-            for started in calls:
-                await self._complete_unanswered(started, at=at, error=ended.call)
+            for call_id in self._tools.unanswered():
+                proposal = self._tools.take(call_id)
+                if proposal is None:
+                    continue
+                try:
+                    with self._keeping_failure():
+                        await self._record_event(
+                            model_events.unanswered_tool_event(
+                                proposal, at=at, reason=ended.tool_call
+                            )
+                        )
+                except BaseException:
+                    self._tools.restore(proposal)
+                    raise
+            for key in list(self._running_tools):
+                running = self._running_tools.pop(key, None)
+                if running is None:
+                    continue
+                try:
+                    with self._keeping_failure():
+                        await self._record_event(
+                            _unfinished(running, at=at, reason=ended.tool)
+                        )
+                except BaseException:
+                    self._running_tools[key] = running
+                    raise
+            for started in list(self._pending.values()):
+                if ended is _TURN_ENDED and started.phase != "agent":
+                    continue
+                if self._pending.pop(started.uuid, None) is None:
+                    continue
+                if ended is _TURN_ENDED:
+                    self._ended_unanswered.add(started.uuid)
+                try:
+                    await self._complete_unanswered(started, at=at, error=ended.call)
+                except BaseException:
+                    self._pending[started.uuid] = started
+                    self._ended_unanswered.discard(started.uuid)
+                    self._counts["unanswered_calls"] -= 1
+                    raise
 
     async def _complete_unanswered(
         self, started: RelayCallStarted, *, at: datetime.datetime, error: str
@@ -583,9 +604,12 @@ class TrialRelay:
     ) -> None:
         """Complete a served tool's event. One the end of the agent's turn already
         took is completed again once that end has written its error (``_completing``),
-        so this outcome supersedes the error."""
-        late = self._running_tools.pop(str(running.uuid), None) is None
+        so this outcome supersedes the error; when that end was cancelled and put the
+        tool back, it is taken again, so ``close`` does not error it after."""
+        key = str(running.uuid)
+        late = self._running_tools.pop(key, None) is None
         async with self._completing if late else contextlib.nullcontext():
+            self._running_tools.pop(key, None)
             finished = datetime.datetime.now(datetime.UTC)
             await self._record_event(
                 running.model_copy(
@@ -780,8 +804,11 @@ class TrialRelay:
             call.uuid in self._ended_unanswered
         ):
             async with self._completing:
-                self._ended_unanswered.discard(call.uuid)
-                self._counts["unanswered_calls"] -= 1
+                # The end of the turn, cancelled, may have put the call back uncounted.
+                self._pending.pop(call.uuid, None)
+                if call.uuid in self._ended_unanswered:
+                    self._ended_unanswered.discard(call.uuid)
+                    self._counts["unanswered_calls"] -= 1
                 await self._record_call(call)
             return
         await self._record_call(call)
