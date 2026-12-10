@@ -111,7 +111,8 @@ class ClosingRelay:
 @dataclasses.dataclass
 class HangingRelay:
     """A relay whose first ``hangs`` closes wait for ``released``. A cancellation ends
-    such a wait unless the relay is ``deaf``; the close then raises ``error``, if any."""
+    such a wait unless the relay is ``deaf``; the close then raises ``error``, if any.
+    ``cut`` is set once such a wait is cancelled."""
 
     order: list[str]
     outcome: RelayOutcome
@@ -119,6 +120,7 @@ class HangingRelay:
     deaf: bool = False
     error: BaseException | None = None
     released: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    cut: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     caller_keys: frozenset[str] = frozenset({"caller-key"})
     verifier_conversation: object | None = None
 
@@ -135,6 +137,7 @@ class HangingRelay:
                 try:
                     _ = await self.released.wait()
                 except asyncio.CancelledError:
+                    self.cut.set()
                     if not self.deaf:
                         raise
         except asyncio.CancelledError:
@@ -160,14 +163,18 @@ class CutReturningRelay(HangingRelay):
 @dataclasses.dataclass
 class StopCancellingRelay:
     """A relay whose first ``hangs`` closes wait until they are cancelled or
-    ``released``. The next close queues the cancellation of ``stopping``, then raises
-    ``error``, so the stop's cancellation is already due when that close ends."""
+    ``released``; ``cut`` is set once such a wait is cancelled. The next close queues
+    the cancellation of ``stopping``, then raises ``error``, so the stop's cancellation
+    is already due when that close ends. A relay that ``fails_on_its_cut`` does this in
+    its hanging close itself, once that close's wait is cancelled."""
 
     order: list[str]
     error: BaseException
     hangs: int = 0
     stopping: asyncio.Task[None] | None = None
+    fails_on_its_cut: bool = False
     released: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    cut: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     caller_keys: frozenset[str] = frozenset({"caller-key"})
     verifier_conversation: object | None = None
 
@@ -178,7 +185,12 @@ class StopCancellingRelay:
         self.order.append("relay.close")
         if self.hangs > 0:
             self.hangs -= 1
-            _ = await self.released.wait()
+            try:
+                _ = await self.released.wait()
+            except asyncio.CancelledError:
+                self.cut.set()
+                if not self.fails_on_its_cut:
+                    raise
         assert self.stopping is not None
         _ = asyncio.get_running_loop().call_soon(self.stopping.cancel)
         raise self.error
@@ -513,24 +525,38 @@ async def test_a_relay_close_that_hangs_is_cut_at_its_limit_and_the_container_st
     assert elapsed < limit + 2.0
 
 
-async def test_a_cut_close_that_fails_on_its_cancellation_gives_the_sink_nothing(
+async def test_a_cut_close_that_fails_on_its_cancellation_gives_the_sink_nothing_and_logs_its_error_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A cut close that fails inside the wait after its cancellation gives the sink
-    nothing, and its error, which ``stop`` raises, is logged exactly once: the close
-    ended within the wait, so it is not one ``stop`` left running."""
+    nothing, and its error, which ``stop`` raises, is logged exactly once, by ``stop``:
+    the close ended within the wait, so it is not one ``stop`` left running in
+    ``_CUT_CLOSES``."""
     _ = _short_close_limits(monkeypatch)
+    # A set of this test's own: no close an earlier test cut and left running is in it.
+    monkeypatch.setattr(
+        relay_environment, "_CUT_CLOSES", set[asyncio.Task[RelayOutcome]]()
+    )
     error = RuntimeError("relay close failed on its cut")
     environment, _ = _stop_a_hanging_relay(tmp_path, monkeypatch, error=error)
 
     with pytest.raises(RuntimeError, match="relay close failed on its cut"):
         await environment.stop(delete=False)
-    await asyncio.sleep(0)  # every done callback of the cut close has run
+    await asyncio.sleep(0)  # let any callback scheduled as stop returns run
 
     assert Host.event_sink.order == ["relay.close", "stop"]
     assert Host.event_sink.outcomes == []
-    logged = [record.exc_info[1] for record in caplog.records if record.exc_info]
-    assert logged == [error]
+    assert not relay_environment._CUT_CLOSES
+    logged = [
+        (record.getMessage(), record.exc_info[1])
+        for record in caplog.records
+        if record.exc_info
+    ]
+    stop_logs = (
+        "The relay's or the host sink's close failed; the inner environment stops next"
+    )
+    assert logged == [(stop_logs, error)]
+    assert "A cut relay close ended with an error" not in caplog.messages
 
 
 @pytest.mark.parametrize(
@@ -649,6 +675,48 @@ async def test_a_cancelled_stop_still_stops_the_inner_environment_and_keeps_no_o
     assert Host.event_sink.outcomes == []
 
 
+async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_logs_its_error_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancellation that interrupts ``stop`` as it waits for a cut close that still
+    runs propagates, after the inner stop. The close is held in ``_CUT_CLOSES`` until
+    it ends; its error is then logged once, as a cut close's, and ``stop`` logs
+    nothing."""
+    _ = _short_close_limits(monkeypatch)
+    # A set of this test's own: no close an earlier test cut and left running is in it.
+    monkeypatch.setattr(
+        relay_environment, "_CUT_CLOSES", set[asyncio.Task[RelayOutcome]]()
+    )
+    error = RuntimeError("relay close failed after the stop was cancelled")
+    environment, relay = _stop_a_hanging_relay(
+        tmp_path, monkeypatch, deaf=True, error=error
+    )
+    stopping = asyncio.create_task(environment.stop(delete=False))
+    # The close ignores its cut, so ``stop`` now waits for it.
+    await asyncio.wait_for(relay.cut.wait(), timeout=5)
+
+    _ = stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert Host.event_sink.order == ["relay.close", "stop"]
+    assert Host.event_sink.outcomes == []
+    assert [close.done() for close in relay_environment._CUT_CLOSES] == [False]
+    assert [record for record in caplog.records if record.exc_info] == []
+    (held,) = relay_environment._CUT_CLOSES
+
+    relay.released.set()
+    _ = await asyncio.wait({held}, timeout=5)
+
+    assert not relay_environment._CUT_CLOSES
+    logged = [
+        (record.getMessage(), record.exc_info[1])
+        for record in caplog.records
+        if record.exc_info
+    ]
+    assert logged == [("A cut relay close ended with an error", error)]
+
+
 @pytest.mark.parametrize(
     "hangs",
     [
@@ -690,6 +758,53 @@ async def test_a_close_that_fails_as_the_stop_is_cancelled_logs_its_error_once(
     assert logged == [error]
     assert order == [*["relay.close"] * (hangs + 1), "stop"]
     assert Host.event_sink.outcomes == []
+
+
+async def test_a_cut_close_that_fails_as_the_stop_is_cancelled_is_not_held_and_logs_its_error_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a cut close fails inside the wait after its cancellation and the stop's
+    cancellation is already due, that cancellation propagates, after the inner stop.
+    The close ended, so it is not held in ``_CUT_CLOSES``; its error is logged once, as
+    one that ended as ``stop`` was interrupted."""
+    _ = _short_close_limits(monkeypatch)
+    # A set of this test's own: no close an earlier test cut and left running is in it.
+    monkeypatch.setattr(
+        relay_environment, "_CUT_CLOSES", set[asyncio.Task[RelayOutcome]]()
+    )
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    _record_the_inner_stop(monkeypatch, order)
+    error = RuntimeError("cut relay close failed as the stop was cancelled")
+    relay = StopCancellingRelay(order, error, hangs=1, fails_on_its_cut=True)
+    environment.attach_relay(relay)
+    stopping = asyncio.create_task(environment.stop(delete=False))
+    relay.stopping = stopping
+    # Should the hanging close never be cut, its release after 5 s ends the hang, so
+    # this test fails instead of waiting forever.
+    backstop = asyncio.get_running_loop().call_later(5, relay.released.set)
+
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    backstop.cancel()
+
+    assert relay.cut.is_set()
+    assert order == ["relay.close", "stop"]
+    assert Host.event_sink.outcomes == []
+    assert not relay_environment._CUT_CLOSES
+    logged = [
+        (record.getMessage(), record.exc_info[1])
+        for record in caplog.records
+        if record.exc_info
+    ]
+    assert logged == [
+        ("A relay close ended with an error as stop was interrupted", error)
+    ]
 
 
 async def test_a_failed_relay_close_gives_the_sink_nothing_and_still_stops_the_inner_environment(
