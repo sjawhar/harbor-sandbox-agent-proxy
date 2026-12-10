@@ -138,6 +138,33 @@ class HangingRelay:
         return self.outcome
 
 
+@dataclasses.dataclass
+class StopCancellingRelay:
+    """A relay whose first ``hangs`` closes wait until they are cancelled or
+    ``released``. The next close queues the cancellation of ``stopping``, then raises
+    ``error``, so the stop's cancellation is already due when that close ends."""
+
+    order: list[str]
+    error: BaseException
+    hangs: int = 0
+    stopping: asyncio.Task[None] | None = None
+    released: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    caller_keys: frozenset[str] = frozenset({"caller-key"})
+    verifier_conversation: object | None = None
+
+    def phase_env(self) -> dict[str, str]:
+        return {}
+
+    async def close(self) -> RelayOutcome:
+        self.order.append("relay.close")
+        if self.hangs > 0:
+            self.hangs -= 1
+            _ = await self.released.wait()
+        assert self.stopping is not None
+        _ = asyncio.get_running_loop().call_soon(self.stopping.cancel)
+        raise self.error
+
+
 class CapturingTrialRelay:
     latest: ClassVar[CapturingTrialRelay | None] = None
 
@@ -582,6 +609,49 @@ async def test_a_cancelled_stop_still_stops_the_inner_environment_and_keeps_no_o
 
     assert order == ["relay.close", "stop"]
     assert environment.outcome is None
+    assert Host.event_sink.outcomes == []
+
+
+@pytest.mark.parametrize(
+    "hangs",
+    [
+        pytest.param(0, id="its-first-close"),
+        pytest.param(1, id="its-second-close"),
+    ],
+)
+async def test_a_close_that_fails_as_the_stop_is_cancelled_logs_its_error_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hangs: int,
+) -> None:
+    """When the stop's cancellation is already due as a close fails, the cancellation
+    propagates and the close's error is logged once, not lost."""
+    _ = _short_close_limits(monkeypatch)
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    _record_the_inner_stop(monkeypatch, order)
+    error = RuntimeError("relay close failed as the stop was cancelled")
+    relay = StopCancellingRelay(order, error, hangs=hangs)
+    environment.attach_relay(relay)
+    stopping = asyncio.create_task(environment.stop(delete=False))
+    relay.stopping = stopping
+    # Should the hanging close never be cut, its release after 5 s ends the hang, so
+    # this test fails instead of waiting forever.
+    backstop = asyncio.get_running_loop().call_later(5, relay.released.set)
+
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    backstop.cancel()
+
+    logged = [record.exc_info[1] for record in caplog.records if record.exc_info]
+    assert logged == [error]
+    assert order == [*["relay.close"] * (hangs + 1), "stop"]
     assert Host.event_sink.outcomes == []
 
 
