@@ -706,9 +706,11 @@ async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_
     it ends; its error is then logged once, as a cut close's, and ``stop`` logs
     nothing."""
     limit, cut_wait = _short_close_limits(monkeypatch)
-    # The cut stays where ``_short_close_limits`` puts it, but the wait after it lasts
-    # 5 s, not 0.1 s: the cancellation below must land within that wait, which a slow
-    # step of a loaded runner could otherwise end first.
+    # The cut stays where ``_short_close_limits`` puts it: ``stop`` cuts the close
+    # ``2 * _CUT_CLOSE_WAIT_SEC`` before ``RELAY_CLOSE_TIMEOUT_SEC``, and the limit
+    # below is that cut plus two of the new waits. The wait after the cut lasts 5 s,
+    # not 0.1 s: the cancellation below must land within that wait, which a slow step
+    # of a loaded runner could otherwise end first.
     long_cut_wait = 5.0
     monkeypatch.setattr(relay_environment, "_CUT_CLOSE_WAIT_SEC", long_cut_wait)
     monkeypatch.setattr(
@@ -740,6 +742,9 @@ async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_
         "The relay's or the host sink's close failed; the inner environment stops next"
     )
     assert stop_logs not in caplog.messages
+    # The close still runs, so the interrupted wait held it rather than logging it.
+    interrupted_logs = "A relay close ended with an error as stop was interrupted"
+    assert interrupted_logs not in caplog.messages
     (held,) = relay_environment._CUT_CLOSES
 
     relay.released.set()
