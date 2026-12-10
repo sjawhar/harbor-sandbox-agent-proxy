@@ -506,18 +506,23 @@ async def test_a_relay_close_that_hangs_is_cut_at_its_limit_and_the_container_st
 
 
 async def test_a_cut_close_that_fails_on_its_cancellation_gives_the_sink_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A cut close that fails inside the wait after its cancellation gives the sink
+    nothing, and its error, which ``stop`` raises, is logged exactly once: the close
+    ended within the wait, so it is not one ``stop`` left running."""
     _ = _short_close_limits(monkeypatch)
-    environment, _ = _stop_a_hanging_relay(
-        tmp_path, monkeypatch, error=RuntimeError("relay close failed on its cut")
-    )
+    error = RuntimeError("relay close failed on its cut")
+    environment, _ = _stop_a_hanging_relay(tmp_path, monkeypatch, error=error)
 
     with pytest.raises(RuntimeError, match="relay close failed on its cut"):
         await environment.stop(delete=False)
+    await asyncio.sleep(0)  # every done callback of the cut close has run
 
     assert Host.event_sink.order == ["relay.close", "stop"]
     assert Host.event_sink.outcomes == []
+    logged = [record.exc_info[1] for record in caplog.records if record.exc_info]
+    assert logged == [error]
 
 
 @pytest.mark.parametrize(
