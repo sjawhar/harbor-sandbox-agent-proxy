@@ -682,7 +682,17 @@ async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_
     runs propagates, after the inner stop. The close is held in ``_CUT_CLOSES`` until
     it ends; its error is then logged once, as a cut close's, and ``stop`` logs
     nothing."""
-    _ = _short_close_limits(monkeypatch)
+    limit, cut_wait = _short_close_limits(monkeypatch)
+    # The cut stays where ``_short_close_limits`` puts it, but the wait after it lasts
+    # 5 s, not 0.1 s: the cancellation below must land within that wait, which a slow
+    # step of a loaded runner could otherwise end first.
+    long_cut_wait = 5.0
+    monkeypatch.setattr(relay_environment, "_CUT_CLOSE_WAIT_SEC", long_cut_wait)
+    monkeypatch.setattr(
+        relay_environment,
+        "RELAY_CLOSE_TIMEOUT_SEC",
+        limit - 2 * cut_wait + 2 * long_cut_wait,
+    )
     # A set of this test's own: no close an earlier test cut and left running is in it.
     monkeypatch.setattr(
         relay_environment, "_CUT_CLOSES", set[asyncio.Task[RelayOutcome]]()
@@ -703,6 +713,10 @@ async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_
     assert Host.event_sink.outcomes == []
     assert [close.done() for close in relay_environment._CUT_CLOSES] == [False]
     assert [record for record in caplog.records if record.exc_info] == []
+    stop_logs = (
+        "The relay's or the host sink's close failed; the inner environment stops next"
+    )
+    assert stop_logs not in caplog.messages
     (held,) = relay_environment._CUT_CLOSES
 
     relay.released.set()
@@ -715,6 +729,7 @@ async def test_a_stop_cancelled_in_its_wait_for_a_cut_close_holds_the_close_and_
         if record.exc_info
     ]
     assert logged == [("A cut relay close ended with an error", error)]
+    assert stop_logs not in caplog.messages
 
 
 @pytest.mark.parametrize(
