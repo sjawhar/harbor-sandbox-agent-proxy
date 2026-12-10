@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import datetime
@@ -93,6 +94,24 @@ _TESTS_MIRROR_TEMPLATE = ".sandbox-agent-proxy-tests-mirror.XXXXXXXXXX"
 _TESTS_MIRROR_PREFIX = _TESTS_MIRROR_TEMPLATE.rstrip("X")
 _ROOT_UID = 0
 _REFUSED_EXIT = 3
+# The only record of a stop's duration is each trial's result.json: from
+# `verifier.finished_at` to the trial's `finished_at`, over 176 sessions read on
+# 2026-12-10, the whole stop in its earlier order (the container's deletion, the
+# relay's close, the sink's close and Harbor's own teardown) took median 2.439 s,
+# p99 12.727 s and at most 16.209 s. No record times the close alone with the
+# container up; 60 s is 3.7 times the longest whole stop.
+RELAY_CLOSE_TIMEOUT_SEC = 60.0
+"""Seconds ``stop`` waits in all for the relay's close, which runs while the container
+is up."""
+# The relay's close is cut at RELAY_CLOSE_TIMEOUT_SEC - 2 * _CUT_CLOSE_WAIT_SEC =
+# 60 - 2 * 5 = 50 s, still 3.1 times the longest whole stop. A cancellation normally
+# ends a cut close at its next await; `stop` then waits at most 5 s for the cut close
+# and at most 5 s more for the relay's second close: 50 + 5 + 5 = 60 s in all, also
+# for a relay whose closes a cancellation does not end. Such a close outlives that
+# wait, held in `_CUT_CLOSES` until it ends.
+_CUT_CLOSE_WAIT_SEC = 5.0
+"""Seconds ``stop`` waits for a cut close to end, and then for the relay's second
+close."""
 
 MANAGED_PROVIDER_VARIABLES = (
     frozenset(
@@ -379,6 +398,90 @@ class _RelayPhase(Protocol):
     async def close(self) -> RelayOutcome: ...
 
 
+_CUT_CLOSES: set[asyncio.Task[RelayOutcome]] = set()
+"""Each relay close that ``stop`` cut and that has not ended, held until it ends."""
+
+
+def _close_ended(closing: asyncio.Task[RelayOutcome]) -> None:
+    """Drop ``closing`` from ``_CUT_CLOSES`` and retrieve how it ended. A cut close's
+    error is logged, so it is not silent, nor reported by asyncio as never retrieved."""
+    cut = closing in _CUT_CLOSES
+    _CUT_CLOSES.discard(closing)
+    error = None if closing.cancelled() else closing.exception()
+    if cut and error is not None:
+        logger.warning("A cut relay close ended with an error", exc_info=error)
+
+
+def _started_close(relay: _RelayPhase) -> asyncio.Task[RelayOutcome]:
+    closing = asyncio.create_task(relay.close())
+    closing.add_done_callback(_close_ended)
+    return closing
+
+
+def _cut(closing: asyncio.Task[RelayOutcome]) -> None:
+    _CUT_CLOSES.add(closing)
+    _ = closing.cancel()
+
+
+async def _wait_or_detach(closing: asyncio.Task[RelayOutcome], timeout: float) -> None:
+    """Wait up to ``timeout`` for ``closing`` to end. When a cancellation interrupts the
+    wait, ``closing`` is cut if it still runs; if it already ended with an error, that
+    error is logged, since the cancellation propagates in its place."""
+    try:
+        _ = await asyncio.wait({closing}, timeout=timeout)
+    except BaseException:
+        if not closing.done():
+            _cut(closing)
+        elif not closing.cancelled() and (error := closing.exception()) is not None:
+            logger.warning(
+                "A relay close ended with an error as stop was interrupted",
+                exc_info=error,
+            )
+        raise
+
+
+async def _close_within_limit(relay: _RelayPhase) -> RelayOutcome:
+    """Return ``relay``'s outcome, waiting at most ``RELAY_CLOSE_TIMEOUT_SEC`` in all.
+
+    The close is cut ``2 * _CUT_CLOSE_WAIT_SEC`` before that limit, then waited on for
+    at most ``_CUT_CLOSE_WAIT_SEC``. Its outcome, or else the relay's second close
+    within ``_CUT_CLOSE_WAIT_SEC``, keeps every recorded call and the relay's
+    ``proxy_exit`` record, whose ``error`` then names the time-out, so it is never a
+    complete outcome. A second close past its bound is cut too, and ``stop`` raises
+    with no outcome. A cut close that ignores its cancellation outlives this wait,
+    held in ``_CUT_CLOSES`` until it ends.
+    """
+    cut_at = RELAY_CLOSE_TIMEOUT_SEC - 2 * _CUT_CLOSE_WAIT_SEC
+    closing = _started_close(relay)
+    await _wait_or_detach(closing, cut_at)
+    if closing.done():
+        return closing.result()
+    _cut(closing)
+    _ = await asyncio.wait({closing}, timeout=_CUT_CLOSE_WAIT_SEC)
+    error = TimeoutError(f"the relay did not close within {cut_at} s")
+    logger.warning("The relay's close was cut: %s", error)
+    if closing.done() and not closing.cancelled():
+        outcome = closing.result()
+    else:
+        second = _started_close(relay)
+        await _wait_or_detach(second, _CUT_CLOSE_WAIT_SEC)
+        if not second.done():
+            _cut(second)
+            raise TimeoutError(
+                f"{error}, and its second close did not end within "
+                + f"{_CUT_CLOSE_WAIT_SEC} s"
+            )
+        outcome = second.result()
+    return dataclasses.replace(
+        outcome,
+        proxy_exit={
+            **(outcome.proxy_exit or {}),
+            "at": datetime.datetime.now(datetime.UTC).isoformat(),
+            "error": repr(error),
+        },
+    )
+
+
 @runtime_checkable
 class _RemoteExecutable(Protocol):
     async def exec_remote(self, *args: object, **kwargs: object) -> object: ...
@@ -577,18 +680,30 @@ class RelayEnvironment(BaseEnvironment):
 
     @override
     async def stop(self, delete: bool) -> None:
+        """Close the relay, give its outcome to the host sink, then stop the inner
+        environment.
+
+        The inner stop is always called: also after either close raises, or when
+        ``stop`` is cancelled during a close. A cancellation that reaches the inner stop
+        itself can interrupt it, as before; Harbor's trial shields its call of ``stop``.
+        Both closes run while the container is up. ``stop`` waits at most
+        ``RELAY_CLOSE_TIMEOUT_SEC`` in all for the relay's close; a close that ignores
+        its cancellation can outlive ``stop``, held in ``_CUT_CLOSES`` until it ends.
+        The sink's close has no bound: the default ``JsonOutcomeSink`` writes a local
+        file, and a host's own sink may not.
+        """
         relay, self.relay = self.relay, None
         self._tests_mirror = None
         try:
-            await self._inner.stop(delete)
-        finally:
             try:
                 if relay is not None:
                     self.caller_keys = self.caller_keys | relay.caller_keys
-                    self.outcome = await relay.close()
+                    self.outcome = await _close_within_limit(relay)
             finally:
                 if self.outcome is not None:
                     await (await self.open_sink()).close(self._with_sandbox_events())
+        finally:
+            await self._inner.stop(delete)
 
     def _with_sandbox_events(self) -> RelayOutcome:
         """The outcome with the trial's sandbox events among its own, by start time."""
