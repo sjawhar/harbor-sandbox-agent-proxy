@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import gc
 from collections.abc import Collection, Sequence
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, cast
@@ -12,6 +14,7 @@ import harbor.models.agent.context as agent_context
 import pytest
 
 from harbor_sandbox_agent_proxy import agent as relay_agent
+from harbor_sandbox_agent_proxy import environment as relay_environment
 from harbor_sandbox_agent_proxy.environment import (
     RelayEnvironment,
     RunnerSecretExposureError,
@@ -28,6 +31,7 @@ from harbor_sandbox_agent_proxy.routing import (
 from harbor_sandbox_agent_proxy.task_metadata import BridgedMcpServer
 from tests.test_relay_agent import InstalledAgent
 from tests.test_relay_environment import _empty_relay_outcome, _environment, _inner
+from tests.test_trial_relay import _USER, _model_event, _record_events, _relay
 
 
 @dataclasses.dataclass
@@ -35,12 +39,15 @@ class RecordingSink(EventSink):
     order: list[str]
     records: list[object] = dataclasses.field(default_factory=list)
     outcomes: list[RelayOutcome] = dataclasses.field(default_factory=list)
+    close_error: BaseException | None = None
 
     async def record(self, event: object) -> None:
         self.records.append(event)
 
     async def close(self, outcome: RelayOutcome) -> None:
         self.order.append("sink.close")
+        if self.close_error is not None:
+            raise self.close_error
         self.outcomes.append(outcome)
 
 
@@ -93,6 +100,44 @@ class ClosingRelay:
         return self.outcome
 
 
+@dataclasses.dataclass
+class HangingRelay:
+    """A relay whose first ``hangs`` closes wait for ``released``. A cancellation ends
+    such a wait unless the relay is ``deaf``; the close then raises ``error``, if any."""
+
+    order: list[str]
+    outcome: RelayOutcome
+    hangs: int = 1
+    deaf: bool = False
+    error: BaseException | None = None
+    released: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    caller_keys: frozenset[str] = frozenset({"caller-key"})
+    verifier_conversation: object | None = None
+
+    def phase_env(self) -> dict[str, str]:
+        return {}
+
+    async def close(self) -> RelayOutcome:
+        self.order.append("relay.close")
+        if self.hangs == 0:
+            return self.outcome
+        self.hangs -= 1
+        try:
+            while not self.released.is_set():
+                try:
+                    _ = await self.released.wait()
+                except asyncio.CancelledError:
+                    if not self.deaf:
+                        raise
+        except asyncio.CancelledError:
+            if self.error is not None:
+                raise self.error from None
+            raise
+        if self.error is not None:
+            raise self.error
+        return self.outcome
+
+
 class CapturingTrialRelay:
     latest: ClassVar[CapturingTrialRelay | None] = None
 
@@ -123,6 +168,75 @@ class CapturingTrialRelay:
 
 def _wrapped_installed_agent() -> dict[str, str]:
     return {"import_path": f"{InstalledAgent.__module__}:{InstalledAgent.__name__}"}
+
+
+def _record_the_inner_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    order: list[str],
+    *,
+    error: Exception | None = None,
+    container_gone: asyncio.Event | None = None,
+) -> None:
+    """Record the inner environment's stop in ``order``: it raises ``error``, or it
+    deletes the container, which sets ``container_gone``."""
+    inner = _inner()
+    original_stop = inner.stop
+
+    async def stop(delete: bool) -> None:
+        order.append("stop")
+        if error is not None:
+            raise error
+        if container_gone is not None:
+            container_gone.set()
+        await original_stop(delete)
+
+    monkeypatch.setattr(inner, "stop", stop)
+
+
+def _short_close_limits(monkeypatch: pytest.MonkeyPatch) -> tuple[float, float]:
+    """Give a relay's close 0.5 s in all: cut it after 0.3 s, then wait 0.1 s for the
+    cut close and 0.1 s for a second close. With ``raising=False`` a test also runs
+    against a ``stop`` that has no such limits, and fails there on what it does."""
+    limit, cut_wait = 0.5, 0.1
+    monkeypatch.setattr(
+        relay_environment, "RELAY_CLOSE_TIMEOUT_SEC", limit, raising=False
+    )
+    monkeypatch.setattr(
+        relay_environment, "_CUT_CLOSE_WAIT_SEC", cut_wait, raising=False
+    )
+    return limit, cut_wait
+
+
+def _stop_a_hanging_relay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcome: RelayOutcome | None = None,
+    hangs: int = 1,
+    deaf: bool = False,
+    error: BaseException | None = None,
+) -> tuple[RelayEnvironment, HangingRelay]:
+    """A host environment with a ``HangingRelay`` attached, whose inner stop is recorded.
+    Should no close be cut, ``released`` is set after 5 s, so the test fails instead of
+    waiting forever."""
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    _record_the_inner_stop(monkeypatch, order)
+    relay = HangingRelay(
+        order,
+        _empty_relay_outcome() if outcome is None else outcome,
+        hangs=hangs,
+        deaf=deaf,
+        error=error,
+    )
+    environment.attach_relay(relay)
+    _ = asyncio.get_running_loop().call_later(5, relay.released.set)
+    return environment, relay
 
 
 async def test_relay_agent_uses_the_environment_host_for_route_and_tools(
@@ -220,7 +334,7 @@ async def test_host_protected_values_refuse_exec_environment(tmp_path: Path) -> 
         _ = await environment.exec("unsafe", env={"HOST_SECRET": "host-secret"})
 
 
-async def test_host_sink_closes_after_the_inner_environment_stops(
+async def test_the_relay_and_host_sink_close_before_the_inner_environment_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Host.reset()
@@ -230,27 +344,22 @@ async def test_host_sink_closes_after_the_inner_environment_stops(
         relay={"declared_models": ["anthropic/claude-test"]},
     )
     order = Host.event_sink.order
-    inner = _inner()
-    original_stop = inner.stop
-
-    async def stop(delete: bool) -> None:
-        order.append("stop")
-        await original_stop(delete)
-
-    monkeypatch.setattr(inner, "stop", stop)
+    _record_the_inner_stop(monkeypatch, order)
     relay = ClosingRelay(order, _empty_relay_outcome())
     environment.attach_relay(relay)
 
     await environment.stop(delete=False)
 
-    assert order == ["stop", "relay.close", "sink.close"]
+    assert order == ["relay.close", "sink.close", "stop"]
     assert Host.event_sink.outcomes == [relay.outcome]
     assert environment.caller_keys == {"caller-key"}
 
 
-async def test_stop_closes_the_relay_and_sink_when_the_inner_stop_fails(
+async def test_the_relay_closes_before_the_container_stop_can_end_its_proxy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Deleting the trial's container ends the relay's in-sandbox proxy: a close after
+    the inner stop finds it gone and records a proxy exit, one before it does not."""
     Host.reset()
     environment = _environment(
         tmp_path,
@@ -258,22 +367,225 @@ async def test_stop_closes_the_relay_and_sink_when_the_inner_stop_fails(
         relay={"declared_models": ["anthropic/claude-test"]},
     )
     order = Host.event_sink.order
-    inner = _inner()
+    container_gone = asyncio.Event()
+    _record_the_inner_stop(monkeypatch, order, container_gone=container_gone)
 
-    async def stop(_delete: bool) -> None:
-        order.append("stop")
-        raise RuntimeError("inner stop failed")
+    async def hold_the_proxy_in_the_container(
+        *, ready: asyncio.Future[None], stop: asyncio.Event
+    ) -> None:
+        ready.set_result(None)
+        _ = await stop.wait()
+        order.append("relay.close")
+        if container_gone.is_set():
+            raise ConnectionError("container not found")
 
-    monkeypatch.setattr(inner, "stop", stop)
-    environment.attach_relay(ClosingRelay(order, _empty_relay_outcome()))
+    relay = _relay(environment=environment)
+    monkeypatch.setattr(relay, "_hold_proxy", hold_the_proxy_in_the_container)
+    await relay.open_agent_phase()
+    environment.attach_relay(relay)
 
-    with pytest.raises(RuntimeError, match="inner stop failed"):
+    await environment.stop(delete=False)
+
+    assert [outcome.proxy_exit for outcome in Host.event_sink.outcomes] == [None]
+    assert order == ["relay.close", "sink.close", "stop"]
+
+
+@pytest.mark.parametrize(
+    "cancellable",
+    [
+        pytest.param(True, id="its-cancellation-ends-it"),
+        pytest.param(False, id="its-cancellation-does-not-end-it"),
+    ],
+)
+async def test_a_relay_close_that_hangs_is_cut_at_its_limit_and_the_container_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancellable: bool
+) -> None:
+    """A close whose proxy never ends while the container runs is cut at
+    ``RELAY_CLOSE_TIMEOUT_SEC - 2 * _CUT_CLOSE_WAIT_SEC`` and waited on for at most
+    ``_CUT_CLOSE_WAIT_SEC``: the sink gets the recorded calls with a ``proxy_exit``
+    naming the time-out, never a complete outcome, and the container still stops."""
+    limit, cut_wait = _short_close_limits(monkeypatch)
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    container_gone = asyncio.Event()
+    _record_the_inner_stop(monkeypatch, order, container_gone=container_gone)
+
+    async def hold_the_proxy_past_its_close(
+        *, ready: asyncio.Future[None], stop: asyncio.Event
+    ) -> None:
+        ready.set_result(None)
+        _ = await stop.wait()
+        order.append("relay.close")
+        while not container_gone.is_set():
+            try:
+                _ = await container_gone.wait()
+            except asyncio.CancelledError:
+                if cancellable:
+                    raise
+        raise ConnectionError("container not found")
+
+    relay = _relay(environment=environment)
+    monkeypatch.setattr(relay, "_hold_proxy", hold_the_proxy_past_its_close)
+    await relay.open_agent_phase()
+    first = _model_event([_USER], "first reply")
+    await _record_events(monkeypatch, relay, first)
+    environment.attach_relay(relay)
+    loop = asyncio.get_running_loop()
+    # Should the close never be cut, the container's end after 5 s ends the hang, so
+    # this test fails instead of waiting forever.
+    backstop = loop.call_later(5, container_gone.set)
+
+    started = loop.time()
+    await environment.stop(delete=False)
+    elapsed = loop.time() - started
+    backstop.cancel()
+
+    (outcome,) = Host.event_sink.outcomes
+    assert outcome.proxy_exit is not None
+    assert outcome.proxy_exit["error"] == repr(
+        TimeoutError(f"the relay did not close within {limit - 2 * cut_wait} s")
+    )
+    assert outcome.events == [first]
+    assert outcome.calls == relay.calls
+    assert outcome.answered_agent_calls == 1
+    assert order == ["relay.close", "sink.close", "stop"]
+    # A loaded CI runner can delay the event loop's steps; 2 s of slack stays well
+    # under the 5 s backstop, so a close that is never cut still fails this test.
+    assert elapsed < limit + 2.0
+
+
+async def test_a_cut_close_that_fails_on_its_cancellation_gives_the_sink_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = _short_close_limits(monkeypatch)
+    environment, _ = _stop_a_hanging_relay(
+        tmp_path, monkeypatch, error=RuntimeError("relay close failed on its cut")
+    )
+
+    with pytest.raises(RuntimeError, match="relay close failed on its cut"):
         await environment.stop(delete=False)
 
-    assert order == ["stop", "relay.close", "sink.close"]
+    assert Host.event_sink.order == ["relay.close", "stop"]
+    assert Host.event_sink.outcomes == []
 
 
-async def test_stop_stops_the_inner_environment_before_a_relay_close_failure(
+@pytest.mark.parametrize(
+    "deaf",
+    [
+        pytest.param(False, id="their-cancellation-ends-them"),
+        pytest.param(True, id="their-cancellation-does-not-end-them"),
+    ],
+)
+async def test_a_second_close_past_its_bound_gives_the_sink_nothing_and_the_container_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deaf: bool
+) -> None:
+    """A relay whose first and second closes both hang still has its whole close end
+    within ``RELAY_CLOSE_TIMEOUT_SEC``, also when a cancellation does not end them."""
+    limit, cut_wait = _short_close_limits(monkeypatch)
+    environment, relay = _stop_a_hanging_relay(
+        tmp_path, monkeypatch, hangs=2, deaf=deaf
+    )
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    with pytest.raises(
+        TimeoutError, match=f"its second close did not end within {cut_wait} s"
+    ):
+        await environment.stop(delete=False)
+    elapsed = loop.time() - started
+    relay.released.set()
+
+    assert Host.event_sink.order == ["relay.close", "relay.close", "stop"]
+    assert Host.event_sink.outcomes == []
+    # As above, 2 s of scheduling slack stays well under the 5 s backstop.
+    assert elapsed < limit + 2.0
+
+
+async def test_a_cut_close_keeps_the_proxy_exit_record_the_relay_gave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit, cut_wait = _short_close_limits(monkeypatch)
+    earlier = {"at": "2026-12-10T00:00:00+00:00", "phase": "verifier"}
+    environment, _ = _stop_a_hanging_relay(
+        tmp_path,
+        monkeypatch,
+        outcome=dataclasses.replace(_empty_relay_outcome(), proxy_exit=earlier),
+    )
+
+    await environment.stop(delete=False)
+
+    (outcome,) = Host.event_sink.outcomes
+    assert outcome.proxy_exit is not None
+    assert {**outcome.proxy_exit, "at": earlier["at"]} == {
+        **earlier,
+        "error": repr(
+            TimeoutError(f"the relay did not close within {limit - 2 * cut_wait} s")
+        ),
+    }
+    assert outcome.proxy_exit["at"] != earlier["at"]
+
+
+async def test_a_cut_close_that_fails_after_the_stop_logs_its_error_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cut close that its cancellation does not end is held until it ends. Its error
+    then is logged as a warning, and asyncio reports no task exception never
+    retrieved."""
+    _ = _short_close_limits(monkeypatch)
+    environment, relay = _stop_a_hanging_relay(
+        tmp_path,
+        monkeypatch,
+        deaf=True,
+        error=RuntimeError("relay close failed after the stop"),
+    )
+    reports: list[str] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(
+        lambda _loop, context: reports.append(str(context["message"]))
+    )
+    try:
+        await environment.stop(delete=False)
+        relay.released.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        _ = gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert Host.event_sink.order == ["relay.close", "relay.close", "sink.close", "stop"]
+    assert [
+        record.exc_info[1] if record.exc_info else None
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and record.getMessage() == "A cut relay close ended with an error"
+    ] == [relay.error]
+    assert reports == []
+
+
+async def test_a_cancelled_stop_still_stops_the_inner_environment_and_keeps_no_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, _ = _stop_a_hanging_relay(tmp_path, monkeypatch)
+    order = Host.event_sink.order
+    stopping = asyncio.create_task(environment.stop(delete=False))
+    while "relay.close" not in order:
+        await asyncio.sleep(0)
+
+    _ = stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert order == ["relay.close", "stop"]
+    assert environment.outcome is None
+    assert Host.event_sink.outcomes == []
+
+
+async def test_a_failed_relay_close_gives_the_sink_nothing_and_still_stops_the_inner_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Host.reset()
@@ -283,14 +595,7 @@ async def test_stop_stops_the_inner_environment_before_a_relay_close_failure(
         relay={"declared_models": ["anthropic/claude-test"]},
     )
     order = Host.event_sink.order
-    inner = _inner()
-    original_stop = inner.stop
-
-    async def stop(delete: bool) -> None:
-        order.append("stop")
-        await original_stop(delete)
-
-    monkeypatch.setattr(inner, "stop", stop)
+    _record_the_inner_stop(monkeypatch, order)
     environment.attach_relay(
         ClosingRelay(
             order,
@@ -302,7 +607,49 @@ async def test_stop_stops_the_inner_environment_before_a_relay_close_failure(
     with pytest.raises(RuntimeError, match="relay close failed"):
         await environment.stop(delete=False)
 
-    assert order == ["stop", "relay.close"]
+    assert order == ["relay.close", "stop"]
+    assert Host.event_sink.outcomes == []
+
+
+async def test_a_failed_sink_close_still_stops_the_inner_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    Host.event_sink.close_error = RuntimeError("sink close failed")
+    _record_the_inner_stop(monkeypatch, order)
+    environment.attach_relay(ClosingRelay(order, _empty_relay_outcome()))
+
+    with pytest.raises(RuntimeError, match="sink close failed"):
+        await environment.stop(delete=False)
+
+    assert order == ["relay.close", "sink.close", "stop"]
+
+
+async def test_an_inner_stop_failure_propagates_after_the_sink_has_the_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Host.reset()
+    environment = _environment(
+        tmp_path,
+        environment_class=Host,
+        relay={"declared_models": ["anthropic/claude-test"]},
+    )
+    order = Host.event_sink.order
+    _record_the_inner_stop(monkeypatch, order, error=RuntimeError("inner stop failed"))
+    relay = ClosingRelay(order, _empty_relay_outcome())
+    environment.attach_relay(relay)
+
+    with pytest.raises(RuntimeError, match="inner stop failed"):
+        await environment.stop(delete=False)
+
+    assert order == ["relay.close", "sink.close", "stop"]
+    assert Host.event_sink.outcomes == [relay.outcome]
 
 
 async def test_start_does_not_exec_after_starting_the_sandbox(
